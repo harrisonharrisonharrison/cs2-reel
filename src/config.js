@@ -61,6 +61,7 @@ const DEFAULTS = {
     fadeSeconds: 0.25,
     fontFile: '',
     keepWork: false,
+    stretch: false, // fill the frame instead of adding black bars (4:3 recordings → stretched 16:9)
   },
 };
 

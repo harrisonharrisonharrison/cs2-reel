@@ -42,7 +42,8 @@
     "crf": 18,
     "titleCard": true,
     "labels": true,
-    "fontFile": ""
+    "fontFile": "",
+    "stretch": false
   },
   "cleanup": {
     "deleteStagedDemo": true,

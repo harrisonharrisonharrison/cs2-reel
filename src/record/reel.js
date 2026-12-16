@@ -35,6 +35,23 @@ export function findFont(configured) {
   return null;
 }
 
+/**
+ * Scales a clip to the reel size. By default it keeps its shape (black bars where needed);
+ * with reel.stretch it fills the frame, so 4:3 gameplay comes out "true stretched" at 16:9.
+ */
+export function fitFilter({ width: W, height: H, fps, stretch = false }) {
+  const scale = stretch
+    ? `scale=${W}:${H}:flags=lanczos`
+    : `scale=${W}:${H}:force_original_aspect_ratio=decrease:flags=lanczos,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2`;
+  return `${scale},setsar=1,fps=${fps}`;
+}
+
+// ffmpeg reads a fade of length 0 as "the default length", so no fade means no filter.
+function fades(filter, seconds, total) {
+  if (!(seconds > 0)) return [];
+  return [`${filter}=in:st=0:d=${seconds}`, `${filter}=out:st=${Math.max(0, total - seconds)}:d=${seconds}`];
+}
+
 export function clipLabel(clip) {
   const kills = clip.kills.length === 1 ? '' : ` · ${clip.kills.length} kills`;
   const tags = clip.tags.length ? ` · ${clip.tags.join(' · ')}` : '';
@@ -84,7 +101,7 @@ export async function buildReel(plan, recording, { recordingDir, out, reel, log 
 
   const encode = ['-c:v', 'libx264', '-preset', reel.preset, '-crf', String(reel.crf), '-pix_fmt', 'yuv420p', '-r', String(fps),
     '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2'];
-  const fit = `scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${fps}`;
+  const fit = fitFilter(reel);
   const segments = [];
 
   if (reel.titleCard && text) {
@@ -100,7 +117,7 @@ export async function buildReel(plan, recording, { recordingDir, out, reel, log 
     await run(reel.ffmpegPath, ['-y',
       '-f', 'lavfi', '-i', `color=c=0x101418:s=${W}x${H}:r=${fps}:d=${d}`,
       '-f', 'lavfi', '-i', `anullsrc=r=48000:cl=stereo`,
-      '-vf', [...filters, `fade=in:st=0:d=${f}`, `fade=out:st=${d - f}:d=${f}`].join(','),
+      '-vf', [...filters, ...fades('fade', f, d)].join(',') || 'null',
       '-t', String(d), ...encode, 'seg_000.mp4'], { cwd: work });
     segments.push('seg_000.mp4');
   }
@@ -119,8 +136,8 @@ export async function buildReel(plan, recording, { recordingDir, out, reel, log 
       fs.writeFileSync(path.join(work, name), clipLabel(clip));
       vf.push(`${drawText(name, { size: Math.round(H / 30), y: `h-${Math.round(H / 7)}` })}:enable='lt(t,${reel.labelSeconds})'`);
     }
-    vf.push(`fade=in:st=0:d=${f}`, `fade=out:st=${Math.max(0, d - f)}:d=${f}`);
-    const af = `aresample=48000,afade=in:st=0:d=${f},afade=out:st=${Math.max(0, d - f)}:d=${f}`;
+    vf.push(...fades('fade', f, d));
+    const af = ['aresample=48000', ...fades('afade', f, d)].join(',');
 
     const seg = `seg_${String(rec.index).padStart(3, '0')}.mp4`;
     await run(reel.ffmpegPath, ['-y', '-i', video,

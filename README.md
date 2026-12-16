@@ -118,6 +118,18 @@ What happens:
 
 If CS2 is already open with the agent connected, `record` uses it instead of starting another.
 Run `node src/cli.js hlae-command` to print the launch command and start it yourself.
+**Stretched 4:3.** To record in 4:3 and get the stretched look in a 16:9 reel, set the recording
+to a 4:3 resolution and turn on `reel.stretch`:
+
+```json
+"record": { "width": 1440, "height": 1080 },
+"reel":   { "width": 1920, "height": 1080, "stretch": true }
+```
+
+Each clip is then scaled to fill 1920×1080 edge to edge, the way stretched res looks in game. Without
+`stretch`, a 4:3 clip keeps its shape with black bars at the sides. The title card and labels are
+drawn after scaling, so their text is never stretched.
+
 `record.gameCommands` sets up how the game looks while recording; the default hides the HUD apart
 from the kill feed and the demo playback bar (`demo_ui_mode 0`), turns X-ray and voice off, and
 mutes music. They're sent again once the demo has loaded. If the playback bar still shows up in
