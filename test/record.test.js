@@ -66,6 +66,9 @@ test('records every clip on its ticks, then builds the reel', { timeout: 120_000
     }
     assert.equal(game.observed, 7, 'spectates the player');
     assert.ok(game.commands.includes('cl_draw_only_deathnotices 1'));
+    const loaded = game.commands.indexOf('demo_pause'); // first pause: the demo has just loaded
+    const firstRecord = game.commands.indexOf('mirv_streams record start');
+    assert.ok(game.commands.slice(loaded, firstRecord).includes('demo_ui_mode 0'), 'playback bar hidden again after the demo loads');
     assert.ok(game.commands.some((c) => c.startsWith('demo_gototick 8872')), 'seeks back for the earlier clip');
     assert.ok(!fs.existsSync(path.join(outDir, 'takes')), 'take folders are cleaned up');
     assert.deepEqual(game.playedDemos, [path.join(stagedDir, 'cs2reel_123.dem')], 'played the staged copy');

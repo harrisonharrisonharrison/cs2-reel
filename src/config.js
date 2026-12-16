@@ -36,11 +36,15 @@ const DEFAULTS = {
     keepTakes: false,
     gameCommands: [
       'cl_draw_only_deathnotices 1', // hide the HUD except the kill feed
+      'demo_ui_mode 0', // no demo playback bar (timeline) on screen
       'spec_show_xray 0',
       'voice_enable 0',
       'volume 0.5',
       'snd_musicvolume 0',
     ],
+    // Run once each demo has loaded, after gameCommands are sent again. For toggles such as
+    // "demoui", which flips the playback bar: use it only if the bar still shows on load.
+    demoLoadedCommands: [],
   },
   reel: {
     ffmpegPath: 'ffmpeg',

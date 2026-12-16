@@ -119,7 +119,10 @@ What happens:
 If CS2 is already open with the agent connected, `record` uses it instead of starting another.
 Run `node src/cli.js hlae-command` to print the launch command and start it yourself.
 `record.gameCommands` sets up how the game looks while recording; the default hides the HUD apart
-from the kill feed, turns X-ray and voice off, and mutes music.
+from the kill feed and the demo playback bar (`demo_ui_mode 0`), turns X-ray and voice off, and
+mutes music. They're sent again once the demo has loaded. If the playback bar still shows up in
+your clips, add `"demoui"` to `record.demoLoadedCommands`: it toggles the bar, so it hides it
+when the demo opens with the bar showing.
 
 **`-insecure` matters:** HLAE injects into the game, so CS2 must run with `-insecure` (cs2-reel
 always adds it), which keeps it off VAC-secured servers. Close this CS2 before you go back to

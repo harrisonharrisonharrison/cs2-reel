@@ -111,6 +111,8 @@ export async function recordMatch(plan, { cfg, outDir, link, launch, stage = sta
       intervalMs: 1000,
     });
     await link.exec('demo_pause');
+    // Loading a demo can bring the playback bar back, so settings go in again now.
+    for (const cmd of [...record.gameCommands, ...record.demoLoadedCommands]) await link.exec(cmd);
     await link.lock(plan.player.steamId);
 
     // 2. Each clip: seek a little before it, play, record between its ticks.

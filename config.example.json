@@ -26,11 +26,13 @@
     "ffmpegArgs": "-c:v libx264 -preset fast -crf 16 -pix_fmt yuv420p",
     "gameCommands": [
       "cl_draw_only_deathnotices 1",
+      "demo_ui_mode 0",
       "spec_show_xray 0",
       "voice_enable 0",
       "volume 0.5",
       "snd_musicvolume 0"
-    ]
+    ],
+    "demoLoadedCommands": []
   },
   "reel": {
     "ffmpegPath": "ffmpeg",
