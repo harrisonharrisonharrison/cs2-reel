@@ -18,7 +18,7 @@ const DEFAULTS = {
   autoRender: false,
   cleanup: {
     deleteStagedDemo: true, // the demo copy in game/csgo/cs2reel, as soon as recording ends
-    deleteDemoAfterReel: false, // data/matches/<id>/match.dem once reel.mp4 is built
+    deleteDemoAfterReel: true, // data/matches/<id>/match.dem once reel.mp4 is built
     deleteClipsAfterReel: false, // data/matches/<id>/recording once reel.mp4 is built
   }, // record and build the reel as soon as poll/watch finds a match
   record: {

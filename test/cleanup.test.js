@@ -141,3 +141,16 @@ test('ages and sizes', () => {
   assert.equal(formatBytes(1536), '1.5 KB');
   assert.equal(formatBytes(3 * 1024 ** 3), '3.0 GB');
 });
+
+test('re-recording a match whose demo was cleaned up says how to get it back', async () => {
+  const t = setup();
+  try {
+    const dir = t.match('5');
+    fs.writeFileSync(path.join(dir, 'clips.json'), JSON.stringify({ demo: 'match.dem', shareCode: 'CSGO-aaaaa-bbbbb-ccccc-ddddd-eeeee', clips: [{}] }));
+    fs.rmSync(path.join(dir, 'match.dem'));
+    const { recordTarget } = await import('../src/record/render.js');
+    await assert.rejects(recordTarget('5', t.cfg), /fetch CSGO-aaaaa-bbbbb-ccccc-ddddd-eeeee/);
+  } finally {
+    t.done();
+  }
+});

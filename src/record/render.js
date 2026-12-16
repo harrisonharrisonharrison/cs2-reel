@@ -34,6 +34,10 @@ export async function recordTarget(target, cfg, opts = {}) {
   const { clipsPath, recordingDir } = matchPaths(target, cfg);
   const plan = readPlan(clipsPath);
   if (!plan.clips.length) throw new Error('This match has no kills to record.');
+  if (!fs.existsSync(plan.demo)) {
+    const again = plan.shareCode ? ` Run "fetch ${plan.shareCode}" to download it again (works while Valve still has it).` : '';
+    throw new Error(`The demo ${plan.demo} is gone (deleted after the reel was built?).${again}`);
+  }
   return recordMatch(plan, { cfg, outDir: recordingDir, ...opts });
 }
 

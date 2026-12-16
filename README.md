@@ -136,7 +136,7 @@ and when it goes:
 | Raw HLAE takes | `data/matches/<id>/recording/takes/` | Automatically, even when recording fails (unless `record.keepTakes`) |
 | Reel build files | `data/matches/<id>/recording/reel-work/` | Automatically, even when the reel fails (unless `reel.keepWork`) |
 | Half-finished download | `data/matches/<id>/match.dem.part` | Automatically when the download fails |
-| Downloaded demo | `data/matches/<id>/match.dem` | With `cleanup`, or automatically after the reel with `cleanup.deleteDemoAfterReel: true` |
+| Downloaded demo | `data/matches/<id>/match.dem` | Automatically once the reel is built (`cleanup.deleteDemoAfterReel`, on by default), or with `cleanup` |
 | Recorded clips | `data/matches/<id>/recording/` | With `cleanup --clips`, or automatically with `cleanup.deleteClipsAfterReel: true` |
 | The reel | `data/matches/<id>/reel.mp4` | Only with `cleanup --all` |
 
@@ -151,7 +151,9 @@ node src/cli.js cleanup 3230642215713767580 # just this match
 `cleanup` keeps the demo and clips of any match without a `reel.mp4`, so you can still render it;
 use `--all` to delete those too. It only touches files cs2-reel made: the match folders under
 `data/` and `cs2reel_*.dem` copies in CS2's folder. A demo you parsed yourself is never deleted.
-Once a match's demo is gone you can't re-record it, and Valve only keeps demos for a few weeks.
+Once a match's demo is gone, re-recording it means downloading it again with `fetch <share code>`,
+which only works while Valve still has it (a few weeks). Set `cleanup.deleteDemoAfterReel: false`
+to keep demos instead.
 
 ## Limits
 
