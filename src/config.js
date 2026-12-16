@@ -1,0 +1,54 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
+const DEFAULTS = {
+  steamId: '',
+  steamApiKey: '',
+  authCode: '',
+  lastShareCode: '',
+  bot: { accountName: '', password: '' },
+  dataDir: './data',
+  pollIntervalSeconds: 300,
+  clip: {
+    preSeconds: 4, // footage kept before a kill
+    postSeconds: 2, // footage kept after a kill
+    mergeGapSeconds: 2, // kills whose windows are this close become one clip
+    includeTeamKills: false,
+  },
+};
+
+const ENV = {
+  STEAM_ID: ['steamId'],
+  STEAM_API_KEY: ['steamApiKey'],
+  STEAM_AUTH_CODE: ['authCode'],
+  STEAM_LAST_SHARE_CODE: ['lastShareCode'],
+  BOT_ACCOUNT_NAME: ['bot', 'accountName'],
+  BOT_PASSWORD: ['bot', 'password'],
+};
+
+export function loadConfig(file = process.env.CS2_REEL_CONFIG || 'config.json') {
+  let fromFile = {};
+  if (fs.existsSync(file)) fromFile = JSON.parse(fs.readFileSync(file, 'utf8'));
+
+  const cfg = {
+    ...DEFAULTS,
+    ...fromFile,
+    bot: { ...DEFAULTS.bot, ...fromFile.bot },
+    clip: { ...DEFAULTS.clip, ...fromFile.clip },
+  };
+  for (const [name, keyPath] of Object.entries(ENV)) {
+    if (!process.env[name]) continue;
+    let target = cfg;
+    for (const k of keyPath.slice(0, -1)) target = target[k];
+    target[keyPath.at(-1)] = process.env[name];
+  }
+  cfg.dataDir = path.resolve(cfg.dataDir);
+  return cfg;
+}
+
+export function requireFields(cfg, fields) {
+  const missing = fields.filter((f) => !f.split('.').reduce((o, k) => o?.[k], cfg));
+  if (missing.length) {
+    throw new Error(`Missing config: ${missing.join(', ')} (set them in config.json, see config.example.json)`);
+  }
+}

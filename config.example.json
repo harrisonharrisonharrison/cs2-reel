@@ -1,0 +1,18 @@
+{
+  "steamId": "76561198000000000",
+  "steamApiKey": "get one at https://steamcommunity.com/dev/apikey",
+  "authCode": "XXXX-XXXXX-XXXX",
+  "lastShareCode": "CSGO-xxxxx-xxxxx-xxxxx-xxxxx-xxxxx",
+  "bot": {
+    "accountName": "a second Steam account, not your main",
+    "password": ""
+  },
+  "dataDir": "./data",
+  "pollIntervalSeconds": 300,
+  "clip": {
+    "preSeconds": 4,
+    "postSeconds": 2,
+    "mergeGapSeconds": 2,
+    "includeTeamKills": false
+  }
+}

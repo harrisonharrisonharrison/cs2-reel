@@ -1,0 +1,23 @@
+{
+  "name": "cs2-reel",
+  "version": "1.0.0",
+  "description": "Fetch your CS2 match demos and work out which kills to clip",
+  "main": "index.js",
+  "scripts": {
+    "test": "node --test",
+    "start": "node src/cli.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "dependencies": {
+    "@laihoe/demoparser2": "^0.42.3",
+    "globaloffensive": "^3.3.0",
+    "steam-user": "^5.3.0",
+    "unbzip2-stream": "^1.4.3"
+  },
+  "bin": {
+    "cs2-reel": "src/cli.js"
+  }
+}
