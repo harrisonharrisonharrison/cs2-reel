@@ -15,6 +15,44 @@ const DEFAULTS = {
     mergeGapSeconds: 2, // kills whose windows are this close become one clip
     includeTeamKills: false,
   },
+  autoRender: false, // record and build the reel as soon as poll/watch finds a match
+  record: {
+    hlaePath: 'C:\\Program Files (x86)\\HLAE\\HLAE.exe',
+    cs2Path: 'C:\\Program Files (x86)\\Steam\\steamapps\\common\\Counter-Strike Global Offensive',
+    port: 31337,
+    width: 1920,
+    height: 1080,
+    fps: 60,
+    launchOptions: '-steam -insecure +sv_lan 1 -window -console -novid',
+    launchTimeoutSeconds: 240,
+    prerollSeconds: 2, // demo plays this long before each clip so the camera settles
+    maxPlayThroughSeconds: 15, // closer than this, play to the next clip instead of seeking
+    ffmpegArgs: '-c:v libx264 -preset fast -crf 16 -pix_fmt yuv420p',
+    keepTakes: false,
+    gameCommands: [
+      'cl_draw_only_deathnotices 1', // hide the HUD except the kill feed
+      'spec_show_xray 0',
+      'voice_enable 0',
+      'volume 0.5',
+      'snd_musicvolume 0',
+    ],
+  },
+  reel: {
+    ffmpegPath: 'ffmpeg',
+    ffprobePath: 'ffprobe',
+    width: 1920,
+    height: 1080,
+    fps: 60,
+    crf: 18,
+    preset: 'medium',
+    titleCard: true,
+    titleSeconds: 2.5,
+    labels: true,
+    labelSeconds: 2.5,
+    fadeSeconds: 0.25,
+    fontFile: '',
+    keepWork: false,
+  },
 };
 
 const ENV = {
@@ -24,6 +62,8 @@ const ENV = {
   STEAM_LAST_SHARE_CODE: ['lastShareCode'],
   BOT_ACCOUNT_NAME: ['bot', 'accountName'],
   BOT_PASSWORD: ['bot', 'password'],
+  HLAE_PATH: ['record', 'hlaePath'],
+  CS2_PATH: ['record', 'cs2Path'],
 };
 
 export function loadConfig(file = process.env.CS2_REEL_CONFIG || 'config.json') {
@@ -35,6 +75,8 @@ export function loadConfig(file = process.env.CS2_REEL_CONFIG || 'config.json') 
     ...fromFile,
     bot: { ...DEFAULTS.bot, ...fromFile.bot },
     clip: { ...DEFAULTS.clip, ...fromFile.clip },
+    record: { ...DEFAULTS.record, ...fromFile.record },
+    reel: { ...DEFAULTS.reel, ...fromFile.reel },
   };
   for (const [name, keyPath] of Object.entries(ENV)) {
     if (!process.env[name]) continue;

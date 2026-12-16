@@ -9,6 +9,9 @@ import { getNewShareCodes } from './steamApi.js';
 import { GameCoordinator } from './gc.js';
 import { processShareCode } from './pipeline.js';
 import { analyseDemo, listPlayers, readDemo } from './parse.js';
+import { recordTarget, reelTarget, renderTarget } from './record/render.js';
+import { HlaeLink } from './record/hlaeLink.js';
+import { hlaeArgs, writeAgent } from './record/launcher.js';
 
 const HELP = `cs2-reel: fetch your CS2 demos and work out which moments to clip
 
@@ -19,6 +22,14 @@ const HELP = `cs2-reel: fetch your CS2 demos and work out which moments to clip
   fetch   <share code>        get one match: GC lookup, download, parse
   poll                        process every match newer than the last one seen, then exit
   watch   [--interval SEC]    run poll repeatedly
+
+  record  <match id | x.clips.json>   play the demo in CS2 via HLAE and record each clip (Windows)
+  reel    <match id | x.clips.json>   join the recorded clips into reel.mp4 (needs ffmpeg)
+  render  <match id | x.clips.json>   record, then reel
+  hlae-command                        print the HLAE command line, to start CS2 yourself
+
+  poll and watch also record and build the reel for each new match when autoRender is true
+  in config.json, or with --render.
 
 Settings come from config.json (see config.example.json) or environment variables.`;
 
@@ -33,7 +44,7 @@ function lazyGc(cfg) {
   };
 }
 
-async function poll(cfg, state) {
+async function poll(cfg, state, { render = cfg.autoRender, link } = {}) {
   requireFields(cfg, ['steamId', 'steamApiKey', 'authCode']);
   const firstRun = !state.lastShareCode;
   const known = state.lastShareCode ?? cfg.lastShareCode;
@@ -48,12 +59,22 @@ async function poll(cfg, state) {
 
   console.log(`${codes.length} match(es) to process`);
   for (const code of codes) {
+    let matchId = null;
     try {
-      await processShareCode(code, { cfg, state, gc: lazyGc(cfg) });
+      ({ matchId } = await processShareCode(code, { cfg, state, gc: lazyGc(cfg) }));
     } catch (err) {
       console.error(`  failed: ${err.message} (retry with: fetch ${code})`);
     }
     state.lastShareCode = code;
+    if (render && matchId) {
+      try {
+        const reel = await renderTarget(matchId, cfg, { link });
+        state.updateMatch(matchId, { status: 'rendered', reel: reel.file });
+      } catch (err) {
+        state.updateMatch(matchId, { status: 'render-failed', error: err.message });
+        console.error(`  render failed: ${err.message} (retry with: render ${matchId})`);
+      }
+    }
   }
 }
 
@@ -64,6 +85,7 @@ async function main() {
       steamid: { type: 'string' },
       out: { type: 'string' },
       interval: { type: 'string' },
+      render: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
   });
@@ -103,17 +125,49 @@ async function main() {
       return;
     }
 
-    case 'poll':
-      await poll(cfg, new State(cfg.dataDir));
+    case 'poll': {
+      const render = values.render ?? cfg.autoRender;
+      const link = render ? await new HlaeLink({ port: cfg.record.port }).listen() : undefined;
+      try {
+        await poll(cfg, new State(cfg.dataDir), { render, link });
+      } finally {
+        await link?.close();
+      }
       return;
+    }
+
+    case 'record':
+      await recordTarget(need(arg, 'record <match id | clips.json>'), cfg);
+      return;
+
+    case 'reel':
+      await reelTarget(need(arg, 'reel <match id | clips.json>'), cfg);
+      return;
+
+    case 'render': {
+      const { file } = await renderTarget(need(arg, 'render <match id | clips.json>'), cfg);
+      console.log(`done: ${file}`);
+      return;
+    }
+
+    case 'hlae-command': {
+      const agentPath = writeAgent(cfg.dataDir, cfg.record.port);
+      const quote = (a) => (/[\s"]/.test(a) ? `"${a.replaceAll('"', '\\"')}"` : a);
+      console.log([cfg.record.hlaePath, ...hlaeArgs(cfg.record, { agentPath })].map(quote).join(' '));
+      console.log('\nThen run record/render: they use the open game instead of starting another.');
+      return;
+    }
 
     case 'watch': {
       const seconds = Number(values.interval ?? cfg.pollIntervalSeconds);
       const state = new State(cfg.dataDir);
+      const render = values.render ?? cfg.autoRender;
+      // One link for the whole session, so CS2 stays open between matches.
+      const link = render ? await new HlaeLink({ port: cfg.record.port }).listen() : undefined;
       console.log(`watching for new matches every ${seconds}s (Ctrl+C to stop)`);
       for (;;) {
         try {
-          await poll(cfg, state);
+          await poll(cfg, state, { render, link });
         } catch (err) {
           console.error(err.message);
         }
@@ -125,6 +179,11 @@ async function main() {
       console.log(HELP);
       process.exitCode = 1;
   }
+}
+
+function need(arg, usage) {
+  if (!arg) throw new Error(`Usage: ${usage}`);
+  return arg;
 }
 
 function printClips(r) {

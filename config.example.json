@@ -14,5 +14,32 @@
     "postSeconds": 2,
     "mergeGapSeconds": 2,
     "includeTeamKills": false
+  },
+  "autoRender": false,
+  "record": {
+    "hlaePath": "C:\\Program Files (x86)\\HLAE\\HLAE.exe",
+    "cs2Path": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Counter-Strike Global Offensive",
+    "width": 1920,
+    "height": 1080,
+    "fps": 60,
+    "prerollSeconds": 2,
+    "ffmpegArgs": "-c:v libx264 -preset fast -crf 16 -pix_fmt yuv420p",
+    "gameCommands": [
+      "cl_draw_only_deathnotices 1",
+      "spec_show_xray 0",
+      "voice_enable 0",
+      "volume 0.5",
+      "snd_musicvolume 0"
+    ]
+  },
+  "reel": {
+    "ffmpegPath": "ffmpeg",
+    "width": 1920,
+    "height": 1080,
+    "fps": 60,
+    "crf": 18,
+    "titleCard": true,
+    "labels": true,
+    "fontFile": ""
   }
 }

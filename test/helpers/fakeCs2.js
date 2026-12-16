@@ -1,0 +1,184 @@
+// A stand-in for CS2 + HLAE: runs the real hlae/cs2reel-agent.js in a vm with a fake `mirv`
+// global. The demo advances while unpaused, console commands change its state, and
+// "mirv_streams record start/end" writes a take folder the way HLAE does (screen/video.mp4 + audio.wav).
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { execFileSync } from 'node:child_process';
+import WebSocket from 'ws';
+
+class EventSource {
+  constructor() {
+    this.listeners = new Map();
+  }
+  on(name, cb) {
+    this.listeners.set(name, cb);
+  }
+  off(name) {
+    this.listeners.delete(name);
+  }
+  fire(e) {
+    for (const cb of [...this.listeners.values()]) cb(e);
+  }
+}
+
+export class FakeCs2 {
+  constructor({ players, ticksPerFrame = 4, maxTick = 100_000, csgoDir }) {
+    this.players = players; // [{index, steamId}]
+    this.ticksPerFrame = ticksPerFrame;
+    this.maxTick = maxTick;
+    this.csgoDir = csgoDir;
+    this.demo = null;
+    this.tick = 0;
+    this.paused = false;
+    this.observed = null;
+    this.commands = [];
+    this.recordName = null;
+    this.takeNumber = 0;
+    this.recording = null;
+    this.events = { clientFrameStageNotify: new EventSource(), recordStart: new EventSource(), recordEnd: new EventSource() };
+    this.sockets = [];
+  }
+
+  exec(cmd) {
+    this.commands.push(cmd);
+    const [name, ...rest] = cmd.match(/"[^"]*"|\S+/g);
+    const arg = rest.join(' ');
+    switch (name) {
+      case 'playdemo': {
+        const file = path.join(this.csgoDir, `${arg}.dem`);
+        if (!fs.existsSync(file)) throw new Error(`fake cs2: no demo ${file}`);
+        this.demo = file;
+        this.tick = 0;
+        this.paused = false;
+        this.loadingFrames = 20;
+        break;
+      }
+      case 'demo_pause':
+        this.paused = true;
+        break;
+      case 'demo_resume':
+        this.paused = false;
+        break;
+      case 'demo_gototick':
+        this.tick = Number(rest[0]);
+        break;
+      case 'spec_player':
+        this.observed = Number(rest[0]);
+        break;
+      case 'mirv_streams':
+        if (rest[0] === 'record' && rest[1] === 'name') this.recordName = rest[2].replaceAll('"', '');
+        if (rest[0] === 'record' && rest[1] === 'start') this.startRecording();
+        if (rest[0] === 'record' && rest[1] === 'end') this.endRecording();
+        break;
+    }
+  }
+
+  startRecording() {
+    const takeFolder = path.join(this.recordName, `take${String(this.takeNumber++).padStart(4, '0')}`);
+    fs.mkdirSync(path.join(takeFolder, 'screen'), { recursive: true });
+    this.recording = { takeFolder, startTick: this.tick };
+    this.events.recordStart.fire({ takeFolder });
+  }
+
+  endRecording() {
+    const { takeFolder, startTick } = this.recording;
+    const seconds = Math.max(0.5, (this.tick - startTick) / 64).toFixed(3);
+    execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', `testsrc=s=320x180:r=30:d=${seconds}`,
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', path.join(takeFolder, 'screen', 'video.mp4')]);
+    execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', `sine=f=440:d=${seconds}`, path.join(takeFolder, 'audio.wav')]);
+    this.recording = null;
+    this.events.recordEnd.fire({});
+  }
+
+  entity(index) {
+    const player = this.players.find((p) => p.index === index);
+    if (player) {
+      return { isPlayerController: () => true, getSteamId: () => BigInt(player.steamId), getPlayerControllerHandle: () => index };
+    }
+    if (index === 1000) {
+      // the local spectator's pawn
+      return { getObserverTargetHandle: () => this.observed ?? 0 };
+    }
+    return null;
+  }
+
+  mirv() {
+    const game = this;
+    return {
+      events: this.events,
+      exec: (cmd) => game.exec(cmd),
+      message: () => {},
+      warning: () => {},
+      run_jobs: () => {},
+      run_jobs_async: () => {},
+      getDemoTick: () => (game.demo && !game.loadingFrames ? game.tick : undefined),
+      isPlayingDemo: () => Boolean(game.demo),
+      isDemoPaused: () => game.paused,
+      getDemoFilePath: () => game.demo,
+      getHandleEntryIndex: (h) => h,
+      getEntityFromIndex: (i) => game.entity(i),
+      getEntityFromSplitScreenPlayer: () => ({ getPlayerPawnHandle: () => 1000 }),
+      connect_async: (address) => game.connect(address),
+    };
+  }
+
+  // Same contract as HLAE's: separate in/out halves, one pending operation each.
+  connect(address) {
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket(address);
+      this.sockets.push(ws);
+      const queue = [];
+      let waiting = null;
+      let closed = false;
+      ws.on('message', (d) => (waiting ? (waiting(d.toString()), (waiting = null)) : queue.push(d.toString())));
+      ws.on('close', () => {
+        closed = true;
+        if (waiting) waiting(null);
+      });
+      ws.on('error', reject);
+      let sendPending = false;
+      ws.on('open', () =>
+        resolve({
+          in: {
+            next: () => {
+              if (waiting) return Promise.reject(new Error('next() while another next() is pending'));
+              if (queue.length) return Promise.resolve(queue.shift());
+              if (closed) return Promise.resolve(null);
+              return new Promise((r) => (waiting = r));
+            },
+            drop: () => {},
+          },
+          out: {
+            send: (msg) => {
+              if (sendPending) return Promise.reject(new Error('send() while another send() is pending'));
+              sendPending = true;
+              return new Promise((r) => ws.send(msg, () => ((sendPending = false), r())));
+            },
+            drop: () => ws.close(),
+          },
+        }),
+      );
+    });
+  }
+
+  /** "Launches" the game: loads the agent like +mirv_script_load, then +playdemo. */
+  start({ agentPath, demoArg }) {
+    const context = vm.createContext({ mirv: this.mirv(), globalThis: undefined, console });
+    context.globalThis = context;
+    vm.runInContext(fs.readFileSync(agentPath, 'utf8'), context);
+    if (demoArg) this.exec(`playdemo ${demoArg}`);
+    this.timer = setInterval(() => this.frame(), 2);
+  }
+
+  frame() {
+    if (this.loadingFrames) this.loadingFrames--;
+    else if (this.demo && !this.paused) this.tick = Math.min(this.maxTick, this.tick + this.ticksPerFrame);
+    this.events.clientFrameStageNotify.fire({ curStage: 0, isBefore: true });
+  }
+
+  stop() {
+    clearInterval(this.timer);
+    for (const s of this.sockets) s.close();
+  }
+}

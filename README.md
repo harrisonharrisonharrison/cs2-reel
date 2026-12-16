@@ -1,16 +1,14 @@
 # cs2-reel
 
-Finds your new CS2 matches, downloads their demos and works out which moments to clip.
-This is the first half of an automatic kill-reel pipeline:
+Turns each of your CS2 matches into a kill reel, automatically: it finds new matches, downloads the
+demo, works out your kills, records them in CS2 and joins them into one video.
 
 ```
 Steam Web API ──► share code ──► Game Coordinator (bot) ──► demo URL ──► download .dem ──► clips.json
    (new match?)                     (match info)                                              │
-                                                                         recorder (next step) ◄┘
+                                                                                               ▼
+                 reel.mp4 ◄── ffmpeg: title card, labels, fades ◄── clip_NN.mp4 ◄── CS2 + HLAE records each clip
 ```
-
-`clips.json` lists every one of your kills, grouped into clip windows in demo ticks, ready for a recorder
-(HLAE, or CS2 driven over netcon with OBS) to play back and capture.
 
 ## Setup
 
@@ -85,11 +83,56 @@ How clips are built (change these under `clip` in the config):
 - Warmup kills, suicides and team kills (unless `includeTeamKills`) are left out.
 - Tags: `2K`/`3K`/`4K`/`ACE` (your kills that round), `HS` (every kill in the clip a headshot), `NOSCOPE`, `WALLBANG`, `SMOKE`.
 
+## Recording the reel (Windows)
+
+Recording plays the demo in CS2 and captures it with [HLAE](https://www.advancedfx.org/), which
+records frame by frame at a fixed frame rate, so clips come out smooth whatever your PC can manage
+and start and stop on the exact demo tick.
+
+You need:
+- **HLAE**, a recent release (2.190 or newer), from https://github.com/advancedfx/advancedfx/releases
+- **FFmpeg**, twice over: HLAE looks for it at `<HLAE folder>\ffmpeg\bin\ffmpeg.exe` (unpack an
+  FFmpeg Windows build there, e.g. from https://www.gyan.dev/ffmpeg/builds/). The reel step also
+  needs `ffmpeg` and `ffprobe` on your PATH, or set `reel.ffmpegPath` / `reel.ffprobePath`.
+- Set `record.hlaePath` and `record.cs2Path` in `config.json` if they're not in the default places.
+
+```bash
+node src/cli.js render <match id>             # record, then build data/matches/<id>/reel.mp4
+node src/cli.js record <match id>             # only record: data/matches/<id>/recording/clip_NN.mp4
+node src/cli.js reel <match id>               # only (re)build the reel from the recording
+node src/cli.js render match.clips.json       # a demo you parsed yourself
+node src/cli.js watch --render                # fetch AND render every new match (or "autoRender": true)
+```
+
+What happens:
+1. cs2-reel copies the demo to `game/csgo/cs2reel/`, starts a local websocket on
+   `record.port` (31337), and launches CS2 through HLAE with `-insecure` and its in-game agent
+   script (`hlae/cs2reel-agent.js`, loaded with `mirv_script_load`).
+2. The agent connects back and takes orders: it runs console commands, reports the demo tick,
+   keeps the camera on you (`spec_player`), and fires `mirv_streams record start` / `end`
+   on the exact clip ticks.
+3. For each clip the demo seeks to `prerollSeconds` before it (or just plays on, if the next
+   clip is close), records, pauses. Each HLAE take is copied out as `clip_NN.mp4` + `clip_NN.wav`.
+4. `reel` normalises every clip to one size and frame rate, adds a title card and a short label
+   (`Round 7 · 3K · HS`) and fades, and joins it all into `reel.mp4`.
+
+If CS2 is already open with the agent connected, `record` uses it instead of starting another.
+Run `node src/cli.js hlae-command` to print the launch command and start it yourself.
+`record.gameCommands` sets up how the game looks while recording; the default hides the HUD apart
+from the kill feed, turns X-ray and voice off, and mutes music.
+
+**`-insecure` matters:** HLAE injects into the game, so CS2 must run with `-insecure` (cs2-reel
+always adds it), which keeps it off VAC-secured servers. Close this CS2 before you go back to
+matchmaking and start the game normally from Steam.
+
 ## Limits
 
 - Valve keeps matchmaking demos for only a few weeks, so run `watch` (or `poll` on a schedule) to fetch them soon after each match.
 - Only official Valve matchmaking (Premier, Competitive, Wingman) has share codes. FACEIT demos come from the FACEIT Data API instead (not built yet).
 - The bot account can't be in a CS2 game at the same time, since it would take over the GC session.
+- Recording only runs on Windows. The fetch, parse and reel steps run anywhere with Node and ffmpeg.
+- The recorder has been tested against a simulated game (see `test/helpers/fakeCs2.js`), not yet
+  against a real CS2 + HLAE install. CS2 updates sometimes break HLAE until a new HLAE release arrives.
 
 ## Tests
 
@@ -97,3 +140,7 @@ How clips are built (change these under `clip` in the config):
 npm test
 TEST_DEMO=/path/to/any/cs2.dem npm test   # also runs the end-to-end download + parse test
 ```
+
+`test/record.test.js` runs the real in-game agent script against a fake CS2/HLAE
+(`test/helpers/fakeCs2.js`) and checks every clip is recorded on its ticks, the camera follows the
+player, and the reel comes out the right length (needs ffmpeg).
