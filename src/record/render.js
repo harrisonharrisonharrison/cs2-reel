@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { recordMatch } from './recorder.js';
 import { buildReel } from './reel.js';
+import { cleanupAfterReel } from '../cleanup.js';
 
 /**
  * Where a match's files live. `target` is a match id from data/matches, or a clips.json path
@@ -37,11 +38,14 @@ export async function recordTarget(target, cfg, opts = {}) {
 }
 
 export async function reelTarget(target, cfg, { log = console.log } = {}) {
-  const { clipsPath, recordingDir, reelPath } = matchPaths(target, cfg);
+  const paths = matchPaths(target, cfg);
+  const { clipsPath, recordingDir, reelPath } = paths;
   const manifest = path.join(recordingDir, 'recording.json');
   if (!fs.existsSync(manifest)) throw new Error(`No recording yet for ${target}: run "record ${target}" first.`);
   const recording = JSON.parse(fs.readFileSync(manifest, 'utf8'));
-  return buildReel(readPlan(clipsPath), recording, { recordingDir, out: reelPath, reel: cfg.reel, log });
+  const result = await buildReel(readPlan(clipsPath), recording, { recordingDir, out: reelPath, reel: cfg.reel, log });
+  await cleanupAfterReel(paths, cfg, { log });
+  return result;
 }
 
 export async function renderTarget(target, cfg, opts = {}) {

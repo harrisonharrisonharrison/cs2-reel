@@ -70,6 +70,13 @@ export async function buildReel(plan, recording, { recordingDir, out, reel, log 
   fs.rmSync(work, { recursive: true, force: true });
   fs.mkdirSync(work, { recursive: true });
 
+  try {
+    return await build();
+  } finally {
+    if (!reel.keepWork) fs.rmSync(work, { recursive: true, force: true });
+  }
+
+  async function build() {
   const font = findFont(reel.fontFile);
   const text = Boolean(font) && (reel.labels || reel.titleCard);
   if (font) fs.copyFileSync(font, path.join(work, 'font.ttf'));
@@ -126,9 +133,8 @@ export async function buildReel(plan, recording, { recordingDir, out, reel, log 
   fs.writeFileSync(path.join(work, 'list.txt'), segments.map((s) => `file '${s}'`).join('\n'));
   const outAbs = path.resolve(out);
   await run(reel.ffmpegPath, ['-y', '-f', 'concat', '-safe', '0', '-i', 'list.txt', '-c', 'copy', '-movflags', '+faststart', outAbs], { cwd: work });
-  if (!reel.keepWork) fs.rmSync(work, { recursive: true, force: true });
-
   const total = await durationOf(reel.ffprobePath, outAbs);
   log(`reel: ${outAbs} (${total.toFixed(1)}s)`);
   return { file: outAbs, seconds: total };
+  }
 }

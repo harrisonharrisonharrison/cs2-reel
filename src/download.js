@@ -12,7 +12,12 @@ export async function downloadDemo(url, destPath) {
   const tmp = `${destPath}.part`;
   const body = Readable.fromWeb(res.body);
   const stages = url.split('?')[0].endsWith('.bz2') ? [body, unbzip2()] : [body];
-  await pipeline(...stages, fs.createWriteStream(tmp));
+  try {
+    await pipeline(...stages, fs.createWriteStream(tmp));
+  } catch (err) {
+    fs.rmSync(tmp, { force: true });
+    throw err;
+  }
   fs.renameSync(tmp, destPath);
   return destPath;
 }

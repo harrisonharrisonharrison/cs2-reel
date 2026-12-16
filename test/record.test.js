@@ -48,6 +48,9 @@ test('records every clip on its ticks, then builds the reel', { timeout: 120_000
   const link = await new HlaeLink({ port: 0 }).listen();
   const outDir = path.join(tmp, 'recording');
   const p = plan(demo);
+  const stagedDir = path.join(cs2Path, 'game', 'csgo', 'cs2reel');
+  fs.mkdirSync(stagedDir, { recursive: true });
+  fs.writeFileSync(path.join(stagedDir, 'cs2reel_999.dem'), 'left over from a crashed run');
 
   try {
     const manifest = await recordMatch(p, { cfg, outDir, link, launch: (opts) => game.start(opts), log: () => {} });
@@ -65,7 +68,10 @@ test('records every clip on its ticks, then builds the reel', { timeout: 120_000
     assert.ok(game.commands.includes('cl_draw_only_deathnotices 1'));
     assert.ok(game.commands.some((c) => c.startsWith('demo_gototick 8872')), 'seeks back for the earlier clip');
     assert.ok(!fs.existsSync(path.join(outDir, 'takes')), 'take folders are cleaned up');
-    assert.ok(fs.existsSync(path.join(cs2Path, 'game', 'csgo', 'cs2reel', 'cs2reel_123.dem')), 'demo staged for playdemo');
+    assert.deepEqual(game.playedDemos, [path.join(stagedDir, 'cs2reel_123.dem')], 'played the staged copy');
+    assert.deepEqual(fs.readdirSync(stagedDir), [], 'staged copy and old leftovers deleted');
+    assert.ok(game.commands.includes('disconnect'), 'left the demo before deleting it');
+    assert.ok(fs.existsSync(demo), 'the original demo is untouched');
 
     const reelFile = path.join(tmp, 'reel.mp4');
     const { seconds } = await buildReel(p, manifest, { recordingDir: outDir, out: reelFile, reel: cfg.reel, log: () => {} });

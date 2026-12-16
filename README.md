@@ -125,6 +125,34 @@ from the kill feed, turns X-ray and voice off, and mutes music.
 always adds it), which keeps it off VAC-secured servers. Close this CS2 before you go back to
 matchmaking and start the game normally from Steam.
 
+## Disk space and cleanup
+
+A demo is 100–300 MB, and cs2-reel briefly holds two copies of each one. Here is what each file is
+and when it goes:
+
+| What | Where | Deleted |
+|---|---|---|
+| Demo copy CS2 plays | `game\csgo\cs2reel\cs2reel_<id>.dem` | Automatically when recording ends (`cleanup.deleteStagedDemo`, on by default). If CS2 still holds it, the next recording or `cleanup` removes it |
+| Raw HLAE takes | `data/matches/<id>/recording/takes/` | Automatically, even when recording fails (unless `record.keepTakes`) |
+| Reel build files | `data/matches/<id>/recording/reel-work/` | Automatically, even when the reel fails (unless `reel.keepWork`) |
+| Half-finished download | `data/matches/<id>/match.dem.part` | Automatically when the download fails |
+| Downloaded demo | `data/matches/<id>/match.dem` | With `cleanup`, or automatically after the reel with `cleanup.deleteDemoAfterReel: true` |
+| Recorded clips | `data/matches/<id>/recording/` | With `cleanup --clips`, or automatically with `cleanup.deleteClipsAfterReel: true` |
+| The reel | `data/matches/<id>/reel.mp4` | Only with `cleanup --all` |
+
+```bash
+node src/cli.js cleanup --dry-run           # see what would go, and how much space it frees
+node src/cli.js cleanup                     # demos of matches that have a reel + leftovers
+node src/cli.js cleanup --clips             # ...and their recorded clips (keeps reel.mp4)
+node src/cli.js cleanup --all --older-than 30d   # whole match folders, reels included (asks first)
+node src/cli.js cleanup 3230642215713767580 # just this match
+```
+
+`cleanup` keeps the demo and clips of any match without a `reel.mp4`, so you can still render it;
+use `--all` to delete those too. It only touches files cs2-reel made: the match folders under
+`data/` and `cs2reel_*.dem` copies in CS2's folder. A demo you parsed yourself is never deleted.
+Once a match's demo is gone you can't re-record it, and Valve only keeps demos for a few weeks.
+
 ## Limits
 
 - Valve keeps matchmaking demos for only a few weeks, so run `watch` (or `poll` on a schedule) to fetch them soon after each match.

@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const AGENT_TEMPLATE = fileURLToPath(new URL('../../hlae/cs2reel-agent.js', import.meta.url));
-const DEMO_FOLDER = 'cs2reel'; // under game/csgo
+export const DEMO_FOLDER = 'cs2reel'; // under game/csgo
 
 const fwd = (p) => p.replaceAll('\\', '/');
 // HLAE and CS2 are Windows programs: build their paths the Windows way wherever this runs.

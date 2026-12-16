@@ -15,7 +15,12 @@ const DEFAULTS = {
     mergeGapSeconds: 2, // kills whose windows are this close become one clip
     includeTeamKills: false,
   },
-  autoRender: false, // record and build the reel as soon as poll/watch finds a match
+  autoRender: false,
+  cleanup: {
+    deleteStagedDemo: true, // the demo copy in game/csgo/cs2reel, as soon as recording ends
+    deleteDemoAfterReel: false, // data/matches/<id>/match.dem once reel.mp4 is built
+    deleteClipsAfterReel: false, // data/matches/<id>/recording once reel.mp4 is built
+  }, // record and build the reel as soon as poll/watch finds a match
   record: {
     hlaePath: 'C:\\Program Files (x86)\\HLAE\\HLAE.exe',
     cs2Path: 'C:\\Program Files (x86)\\Steam\\steamapps\\common\\Counter-Strike Global Offensive',
@@ -77,6 +82,7 @@ export function loadConfig(file = process.env.CS2_REEL_CONFIG || 'config.json') 
     clip: { ...DEFAULTS.clip, ...fromFile.clip },
     record: { ...DEFAULTS.record, ...fromFile.record },
     reel: { ...DEFAULTS.reel, ...fromFile.reel },
+    cleanup: { ...DEFAULTS.cleanup, ...fromFile.cleanup },
   };
   for (const [name, keyPath] of Object.entries(ENV)) {
     if (!process.env[name]) continue;

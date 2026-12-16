@@ -12,6 +12,8 @@ import { analyseDemo, listPlayers, readDemo } from './parse.js';
 import { recordTarget, reelTarget, renderTarget } from './record/render.js';
 import { HlaeLink } from './record/hlaeLink.js';
 import { hlaeArgs, writeAgent } from './record/launcher.js';
+import { applyCleanup, formatBytes, parseAge, planCleanup } from './cleanup.js';
+import readline from 'node:readline/promises';
 
 const HELP = `cs2-reel: fetch your CS2 demos and work out which moments to clip
 
@@ -27,6 +29,12 @@ const HELP = `cs2-reel: fetch your CS2 demos and work out which moments to clip
   reel    <match id | x.clips.json>   join the recorded clips into reel.mp4 (needs ffmpeg)
   render  <match id | x.clips.json>   record, then reel
   hlae-command                        print the HLAE command line, to start CS2 yourself
+
+  cleanup [match ids…] [--older-than 30d] [--clips | --all] [--dry-run] [--yes]
+          default: delete demos of matches that have a reel, plus leftovers from failed
+          runs (raw HLAE takes, reel build files, half downloads, demo copies in CS2's folder)
+          --clips  also the recorded clips (keeps reel.mp4 and clips.json)
+          --all    the whole match folder, reel included (asks first unless --yes)
 
   poll and watch also record and build the reel for each new match when autoRender is true
   in config.json, or with --render.
@@ -86,10 +94,15 @@ async function main() {
       out: { type: 'string' },
       interval: { type: 'string' },
       render: { type: 'boolean' },
+      'older-than': { type: 'string' },
+      clips: { type: 'boolean' },
+      all: { type: 'boolean' },
+      'dry-run': { type: 'boolean' },
+      yes: { type: 'boolean', short: 'y' },
       help: { type: 'boolean', short: 'h' },
     },
   });
-  const [command, arg] = positionals;
+  const [command, arg, ...moreArgs] = positionals;
   if (!command || values.help) return console.log(HELP);
 
   const cfg = loadConfig();
@@ -147,6 +160,40 @@ async function main() {
     case 'render': {
       const { file } = await renderTarget(need(arg, 'render <match id | clips.json>'), cfg);
       console.log(`done: ${file}`);
+      return;
+    }
+
+    case 'cleanup': {
+      if (values.clips && values.all) throw new Error('Use --clips or --all, not both.');
+      const level = values.all ? 'all' : values.clips ? 'clips' : 'demos';
+      const state = new State(cfg.dataDir);
+      const plan = planCleanup(cfg, state, {
+        matchIds: [arg, ...moreArgs].filter(Boolean),
+        olderThanMs: values['older-than'] ? parseAge(values['older-than']) : undefined,
+        level,
+      });
+
+      for (const it of plan.items) console.log(`${formatBytes(it.bytes).padStart(9)}  ${it.reason.padEnd(30)}  ${it.path}`);
+      if (plan.skipped.length) {
+        console.log(`\nkept the demos of ${plan.skipped.length} match(es) with no reel yet: ${plan.skipped.map((m) => m.matchId).join(', ')}`);
+        console.log('(render them first, or use --all to delete them anyway)');
+      }
+      if (!plan.items.length) return console.log('nothing to clean up');
+      console.log(`\n${plan.items.length} item(s), ${formatBytes(plan.bytes)}`);
+      if (values['dry-run']) return console.log('dry run: nothing deleted');
+
+      if (level === 'all' && !values.yes) {
+        if (!process.stdin.isTTY) throw new Error('--all deletes reels too: add --yes to confirm.');
+        const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+        const answer = await rl.question('Delete these match folders, reels included? [y/N] ');
+        rl.close();
+        if (!/^y(es)?$/i.test(answer.trim())) return console.log('nothing deleted');
+      }
+
+      const { freed, failed } = await applyCleanup(plan, state, { level });
+      console.log(`freed ${formatBytes(freed)}`);
+      for (const f of failed) console.error(`could not delete ${f.path} (in use?)`);
+      if (failed.length) process.exitCode = 1;
       return;
     }
 

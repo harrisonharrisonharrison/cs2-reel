@@ -41,5 +41,10 @@
     "titleCard": true,
     "labels": true,
     "fontFile": ""
+  },
+  "cleanup": {
+    "deleteStagedDemo": true,
+    "deleteDemoAfterReel": false,
+    "deleteClipsAfterReel": false
   }
 }

@@ -3,7 +3,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { HlaeLink } from './hlaeLink.js';
-import { launchGame, playdemoCommand, stageDemo, writeAgent } from './launcher.js';
+import { cs2Paths, launchGame, playdemoCommand, stageDemo, writeAgent } from './launcher.js';
+import { removeWithRetry, sweepStagedDemos } from '../cleanup.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const fwd = (p) => p.replaceAll('\\', '/');
@@ -83,7 +84,10 @@ export async function recordMatch(plan, { cfg, outDir, link, launch, stage = sta
   const takesDir = path.join(outDir, 'takes');
   fs.mkdirSync(takesDir, { recursive: true });
   const demoName = `cs2reel_${plan.matchId ?? path.basename(plan.demo, '.dem')}`;
+  // Copies left behind by earlier runs that crashed (or that CS2 was still holding).
+  if (cfg.cleanup?.deleteStagedDemo) await sweepStagedDemos(record.cs2Path, { keep: `${demoName}.dem`, log });
   const demoArg = stage(record.cs2Path, path.resolve(plan.demo), demoName);
+  const stagedFile = path.join(cs2Paths(record.cs2Path).csgoDir, `${demoArg}.dem`);
 
   try {
     // 1. Get a game with the agent connected and this demo loaded.
@@ -154,11 +158,18 @@ export async function recordMatch(plan, { cfg, outDir, link, launch, stage = sta
 
     const manifest = { matchId: plan.matchId ?? null, recordedAt: new Date().toISOString(), fps: record.fps, clips: results };
     fs.writeFileSync(path.join(outDir, 'recording.json'), JSON.stringify(manifest, null, 2));
-    if (!record.keepTakes) fs.rmSync(takesDir, { recursive: true, force: true });
     log(`recorded ${results.length} clips → ${outDir}`);
     return manifest;
   } finally {
     await link.lock(null).catch(() => {});
+    if (!record.keepTakes) await removeWithRetry(takesDir, { attempts: 5 });
+    if (cfg.cleanup?.deleteStagedDemo) {
+      // CS2 keeps the demo file open while it's loaded; leave the demo first.
+      if (link.connected) await link.exec('disconnect').catch(() => {});
+      if (!(await removeWithRetry(stagedFile, { attempts: 15 }))) {
+        log(`cleanup: CS2 is still holding ${stagedFile}; it will be deleted on the next run`);
+      }
+    }
     if (ownLink) await link.close();
   }
 }

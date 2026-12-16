@@ -49,11 +49,15 @@ export class FakeCs2 {
         const file = path.join(this.csgoDir, `${arg}.dem`);
         if (!fs.existsSync(file)) throw new Error(`fake cs2: no demo ${file}`);
         this.demo = file;
+        this.playedDemos = [...(this.playedDemos ?? []), file];
         this.tick = 0;
         this.paused = false;
         this.loadingFrames = 20;
         break;
       }
+      case 'disconnect':
+        this.demo = null;
+        break;
       case 'demo_pause':
         this.paused = true;
         break;
