@@ -118,8 +118,9 @@ export async function recordMatch(plan, { cfg, outDir, link, launch, stage = sta
     // 2. Each clip: seek a little before it, play, record between its ticks.
     const preroll = Math.round(record.prerollSeconds * tickRate);
     const results = [];
-    for (const clip of plan.clips) {
-      const label = `clip ${clip.index}/${plan.clips.length} (round ${clip.round}, ticks ${clip.startTick}-${clip.endTick})`;
+    for (const [n, clip] of plan.clips.entries()) {
+      // position in this recording, then the clip's own number from clips.json (its file name)
+      const label = `clip ${n + 1}/${plan.clips.length} (#${clip.index}, round ${clip.round}, ticks ${clip.startTick}-${clip.endTick})`;
       const target = Math.max(1, clip.startTick - preroll);
       s = await link.status();
       // Seek unless the clip is a short play-through ahead of where the demo is.

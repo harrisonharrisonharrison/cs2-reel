@@ -53,7 +53,9 @@ test('records every clip on its ticks, then builds the reel', { timeout: 120_000
   fs.writeFileSync(path.join(stagedDir, 'cs2reel_999.dem'), 'left over from a crashed run');
 
   try {
-    const manifest = await recordMatch(p, { cfg, outDir, link, launch: (opts) => game.start(opts), log: () => {} });
+    const lines = [];
+    const manifest = await recordMatch(p, { cfg, outDir, link, launch: (opts) => game.start(opts), log: (l) => lines.push(l) });
+    assert.ok(lines.some((l) => l.startsWith('clip 3/3 (#3, round 2')), 'progress counts this recording');
 
     assert.equal(manifest.clips.length, 3);
     for (const [i, rec] of manifest.clips.entries()) {
@@ -106,4 +108,30 @@ test('HLAE is started with the custom loader and the agent', () => {
   const cmdLine = args[args.indexOf('-cmdLine') + 1];
   assert.match(cmdLine, /-insecure/);
   assert.match(cmdLine, /\+mirv_script_load "C:\/x\/agent\.js" \+playdemo cs2reel\/cs2reel_1$/);
+});
+
+test('recording only some clips counts them from 1', { timeout: 60_000 }, async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cs2reel-rec-'));
+  const cs2Path = path.join(tmp, 'cs2');
+  const demo = path.join(tmp, 'match.dem');
+  fs.writeFileSync(demo, 'not really a demo');
+  const cfg = loadConfig(path.join(tmp, 'none.json'));
+  cfg.dataDir = path.join(tmp, 'data');
+  cfg.record = { ...cfg.record, cs2Path, port: 0, launchTimeoutSeconds: 20 };
+  const game = new FakeCs2({ csgoDir: path.join(cs2Path, 'game', 'csgo'), players: [{ index: 7, steamId: ME }] });
+  const link = await new HlaeLink({ port: 0 }).listen();
+  const p = plan(demo);
+  p.clips = [p.clips[2], p.clips[1]]; // e.g. only the highlights: clips #3 and #2
+  const lines = [];
+  try {
+    const manifest = await recordMatch(p, { cfg, outDir: path.join(tmp, 'rec'), link, launch: (o) => game.start(o), log: (l) => lines.push(l) });
+    const progress = lines.filter((l) => /^clip \d/.test(l) && l.endsWith('recording'));
+    assert.deepEqual(progress.map((l) => l.split(' (')[0]), ['clip 1/2', 'clip 2/2']);
+    assert.ok(progress[0].includes('(#3,') && progress[1].includes('(#2,'));
+    assert.deepEqual(manifest.clips.map((c) => c.video), ['clip_03.mp4', 'clip_02.mp4'], 'files keep the clip number');
+  } finally {
+    game.stop();
+    await link.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
