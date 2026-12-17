@@ -140,6 +140,58 @@ when the demo opens with the bar showing.
 always adds it), which keeps it off VAC-secured servers. Close this CS2 before you go back to
 matchmaking and start the game normally from Steam.
 
+## Highlights and frag movies
+
+Every clip gets a score for how impressive it is, worked out from the demo. Clips at or above
+`highlights.minScore` (10) are highlights, marked ★.
+
+```bash
+node src/cli.js highlights <match id>            # this match's highlights, and why they scored
+node src/cli.js highlights <match id> --all      # every clip, ranked
+node src/cli.js record --best <match id>         # record only the highlights (much quicker)
+node src/cli.js reel --best <match id>           # reel-best.mp4: only the highlights
+node src/cli.js fragmovie                        # all recorded highlights of all matches
+node src/cli.js fragmovie --top 20 --since 30d --title "December"
+```
+
+```
+★  13  clip 8, round 7  3K NOSCOPE LOW HP
+        +6 3K round, +4 no-scope, +2 5 HP left, +1 kill
+```
+
+What scores (all points are settings, under `highlights.weights`):
+
+| | Points |
+|---|---|
+| Each kill / headshot | 1 / +1 |
+| Your kills in the round: 2K, 3K, 4K, ACE | 2, 6, 12, 22 (for every clip of the round) |
+| Each extra kill within 1 s / 2 s of the one before | 2 / 1 |
+| Won clutch, by enemies left when you became the last alive: 1v1 … 1v5 | 4, 8, 13, 19, 26 |
+| Flick: aim moved 35° / 70° in the 0.2 s before the kill | 2 / 5 |
+| Knife, zeus | 8, 6 |
+| No-scope, jumpshot (+3 more with a sniper), while flashed | 4, 3, 3 |
+| Wallbang, through smoke, sniper kill from 40 m+, 20 HP or less | 2 each |
+| One tap (headshot with the first bullet), eco kill vs a full buy | 2 each |
+| Entry kill, round-winning kill, deagle headshot | 1 each |
+| Kill in a clutch you lost / after the round was over | 1 / −2 |
+
+The thresholds (35°, 40 m, 20 HP, eco values…) are settings too: see `DEFAULT_RULES` in
+`src/highlights.js`, and set any of them under `highlights`. Two examples:
+
+```json
+"highlights": { "minScore": 8, "flickDegrees": 45, "weights": { "knife": 15, "multiKill": { "2": 3, "3": 8, "4": 15, "5": 30 } } }
+```
+
+A highlight brings the other clips of its round along, so a 3K split over three clips stays whole.
+The facts each score is built from (flick angle, clutch, eco…) are saved in `clips.json`, so
+changing the settings re-scores every match, even ones whose demo is deleted.
+
+`fragmovie` takes the recorded highlight clips of every match (or the match ids you name) into one
+video, saved as `data/fragmovies/fragmovie-<date>.mp4`. `--order build` (default) goes from good
+to best, so the best round comes last; `date` keeps the order you played them in; `score` puts the
+best first. `--top N` keeps the N best clips, whole rounds at a time. Highlights that were never
+recorded are listed so you can record them with `record --best`.
+
 ## Disk space and cleanup
 
 A demo is 100–300 MB, and cs2-reel briefly holds two copies of each one. Here is what each file is
@@ -152,13 +204,13 @@ and when it goes:
 | Reel build files | `data/matches/<id>/recording/reel-work/` | Automatically, even when the reel fails (unless `reel.keepWork`) |
 | Half-finished download | `data/matches/<id>/match.dem.part` | Automatically when the download fails |
 | Downloaded demo | `data/matches/<id>/match.dem` | Automatically once the reel is built (`cleanup.deleteDemoAfterReel`, on by default), or with `cleanup` |
-| Recorded clips | `data/matches/<id>/recording/` | With `cleanup --clips`, or automatically with `cleanup.deleteClipsAfterReel: true` |
+| Recorded clips | `data/matches/<id>/recording/` | With `cleanup --clips`, or automatically with `cleanup.deleteClipsAfterReel: true`. Both keep the highlight clips for `fragmovie`: add `--include-highlights`, or set `cleanup.keepHighlightClips: false`, to delete those too |
 | The reel | `data/matches/<id>/reel.mp4` | Only with `cleanup --all` |
 
 ```bash
 node src/cli.js cleanup --dry-run           # see what would go, and how much space it frees
 node src/cli.js cleanup                     # demos of matches that have a reel + leftovers
-node src/cli.js cleanup --clips             # ...and their recorded clips (keeps reel.mp4)
+node src/cli.js cleanup --clips             # ...and their recorded clips, except highlights (keeps reel.mp4)
 node src/cli.js cleanup --all --older-than 30d   # whole match folders, reels included (asks first)
 node src/cli.js cleanup 3230642215713767580 # just this match
 ```

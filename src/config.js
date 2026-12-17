@@ -15,11 +15,15 @@ const DEFAULTS = {
     mergeGapSeconds: 2, // kills whose windows are this close become one clip
     includeTeamKills: false,
   },
+  // Clip scoring for frag movies: minScore, the rules in src/highlights.js (DEFAULT_RULES),
+  // and weights to override any of DEFAULT_WEIGHTS, e.g. { "weights": { "knife": 12 } }.
+  highlights: { minScore: 10, weights: {} },
   autoRender: false,
   cleanup: {
     deleteStagedDemo: true, // the demo copy in game/csgo/cs2reel, as soon as recording ends
     deleteDemoAfterReel: true, // data/matches/<id>/match.dem once reel.mp4 is built
-    deleteClipsAfterReel: false, // data/matches/<id>/recording once reel.mp4 is built
+    deleteClipsAfterReel: false, // data/matches/<id>/recording once reel.mp4 is built…
+    keepHighlightClips: true, // …except the highlight clips, the frag movie's footage
   }, // record and build the reel as soon as poll/watch finds a match
   record: {
     hlaePath: 'C:\\Program Files (x86)\\HLAE\\HLAE.exe',
@@ -88,6 +92,11 @@ export function loadConfig(file = process.env.CS2_REEL_CONFIG || 'config.json') 
     record: { ...DEFAULTS.record, ...fromFile.record },
     reel: { ...DEFAULTS.reel, ...fromFile.reel },
     cleanup: { ...DEFAULTS.cleanup, ...fromFile.cleanup },
+    highlights: {
+      ...DEFAULTS.highlights,
+      ...fromFile.highlights,
+      weights: { ...DEFAULTS.highlights.weights, ...fromFile.highlights?.weights },
+    },
   };
   for (const [name, keyPath] of Object.entries(ENV)) {
     if (!process.env[name]) continue;

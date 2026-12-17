@@ -78,80 +78,100 @@ function drawText(file, { size, y, box = true }) {
 }
 
 /**
- * @param plan clips.json
- * @param recording recording.json (paths relative to recordingDir)
+ * Builds one video from a title card (optional) and segments.
+ * @param title lines for the title card, or null for none
+ * @param segments [{video, audio|null, label|null}] with absolute paths
  */
-export async function buildReel(plan, recording, { recordingDir, out, reel, log = console.log }) {
+export async function buildVideo({ title, segments, workDir, out, reel, log = console.log }) {
   const { width: W, height: H, fps } = reel;
-  const work = path.join(recordingDir, 'reel-work');
-  fs.rmSync(work, { recursive: true, force: true });
-  fs.mkdirSync(work, { recursive: true });
-
+  if (!segments.length) throw new Error('Nothing to put in the video: no recorded clips.');
+  fs.rmSync(workDir, { recursive: true, force: true });
+  fs.mkdirSync(workDir, { recursive: true });
   try {
     return await build();
   } finally {
-    if (!reel.keepWork) fs.rmSync(work, { recursive: true, force: true });
+    if (!reel.keepWork) fs.rmSync(workDir, { recursive: true, force: true });
   }
 
   async function build() {
-  const font = findFont(reel.fontFile);
-  const text = Boolean(font) && (reel.labels || reel.titleCard);
-  if (font) fs.copyFileSync(font, path.join(work, 'font.ttf'));
-  else log('no font found (set reel.fontFile): the reel will have no text');
+    const font = findFont(reel.fontFile);
+    const text = Boolean(font) && (reel.labels || reel.titleCard);
+    if (font) fs.copyFileSync(font, path.join(workDir, 'font.ttf'));
+    else log('no font found (set reel.fontFile): the video will have no text');
 
-  const encode = ['-c:v', 'libx264', '-preset', reel.preset, '-crf', String(reel.crf), '-pix_fmt', 'yuv420p', '-r', String(fps),
-    '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2'];
-  const fit = fitFilter(reel);
-  const segments = [];
+    const encode = ['-c:v', 'libx264', '-preset', reel.preset, '-crf', String(reel.crf), '-pix_fmt', 'yuv420p', '-r', String(fps),
+      '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2'];
+    const fit = fitFilter(reel);
+    const parts = [];
 
-  if (reel.titleCard && text) {
-    const lines = titleLines(plan);
-    const filters = lines.map((line, i) => {
-      fs.writeFileSync(path.join(work, `title_${i}.txt`), line);
-      const size = i === 0 ? Math.round(H / 11) : Math.round(H / 24);
-      const y = i === 0 ? `(h/2)-${Math.round(H / 8)}` : `(h/2)+${Math.round(H / 20) + (i - 1) * Math.round(H / 16)}`;
-      return drawText(`title_${i}.txt`, { size, y, box: false });
-    });
-    const d = reel.titleSeconds;
-    const f = reel.fadeSeconds;
-    await run(reel.ffmpegPath, ['-y',
-      '-f', 'lavfi', '-i', `color=c=0x101418:s=${W}x${H}:r=${fps}:d=${d}`,
-      '-f', 'lavfi', '-i', `anullsrc=r=48000:cl=stereo`,
-      '-vf', [...filters, ...fades('fade', f, d)].join(',') || 'null',
-      '-t', String(d), ...encode, 'seg_000.mp4'], { cwd: work });
-    segments.push('seg_000.mp4');
-  }
-
-  for (const rec of recording.clips) {
-    const clip = plan.clips.find((c) => c.index === rec.index);
-    const video = path.resolve(recordingDir, rec.video);
-    const audio = rec.audio ? path.resolve(recordingDir, rec.audio) : null;
-    const d = await durationOf(reel.ffprobePath, video);
-    const f = Math.min(reel.fadeSeconds, d / 4);
-    log(`reel: clip ${rec.index} (${d.toFixed(1)}s)`);
-
-    const vf = [fit];
-    if (reel.labels && text && clip) {
-      const name = `label_${rec.index}.txt`;
-      fs.writeFileSync(path.join(work, name), clipLabel(clip));
-      vf.push(`${drawText(name, { size: Math.round(H / 30), y: `h-${Math.round(H / 7)}` })}:enable='lt(t,${reel.labelSeconds})'`);
+    if (reel.titleCard && text && title?.length) {
+      const filters = title.map((line, i) => {
+        fs.writeFileSync(path.join(workDir, `title_${i}.txt`), line);
+        const size = i === 0 ? Math.round(H / 11) : Math.round(H / 24);
+        const y = i === 0 ? `(h/2)-${Math.round(H / 8)}` : `(h/2)+${Math.round(H / 20) + (i - 1) * Math.round(H / 16)}`;
+        return drawText(`title_${i}.txt`, { size, y, box: false });
+      });
+      const d = reel.titleSeconds;
+      await run(reel.ffmpegPath, ['-y',
+        '-f', 'lavfi', '-i', `color=c=0x101418:s=${W}x${H}:r=${fps}:d=${d}`,
+        '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo',
+        '-vf', [...filters, ...fades('fade', reel.fadeSeconds, d)].join(',') || 'null',
+        '-t', String(d), ...encode, 'seg_000.mp4'], { cwd: workDir });
+      parts.push('seg_000.mp4');
     }
-    vf.push(...fades('fade', f, d));
-    const af = ['aresample=48000', ...fades('afade', f, d)].join(',');
 
-    const seg = `seg_${String(rec.index).padStart(3, '0')}.mp4`;
-    await run(reel.ffmpegPath, ['-y', '-i', video,
-      ...(audio ? ['-i', audio] : ['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo']),
-      '-map', '0:v:0', '-map', '1:a:0', '-vf', vf.join(','), '-af', af, '-t', d.toFixed(3), ...encode, seg], { cwd: work });
-    segments.push(seg);
-  }
+    for (const [i, segment] of segments.entries()) {
+      const n = i + 1;
+      const d = await durationOf(reel.ffprobePath, segment.video);
+      const f = Math.min(reel.fadeSeconds, d / 4);
+      log(`video: part ${n}/${segments.length} (${d.toFixed(1)}s)`);
 
-  if (!segments.length) throw new Error('Nothing to put in the reel: no clips were recorded.');
-  fs.writeFileSync(path.join(work, 'list.txt'), segments.map((s) => `file '${s}'`).join('\n'));
-  const outAbs = path.resolve(out);
-  await run(reel.ffmpegPath, ['-y', '-f', 'concat', '-safe', '0', '-i', 'list.txt', '-c', 'copy', '-movflags', '+faststart', outAbs], { cwd: work });
-  const total = await durationOf(reel.ffprobePath, outAbs);
-  log(`reel: ${outAbs} (${total.toFixed(1)}s)`);
-  return { file: outAbs, seconds: total };
+      const vf = [fit];
+      if (reel.labels && text && segment.label) {
+        const name = `label_${n}.txt`;
+        fs.writeFileSync(path.join(workDir, name), segment.label);
+        vf.push(`${drawText(name, { size: Math.round(H / 30), y: `h-${Math.round(H / 7)}` })}:enable='lt(t,${reel.labelSeconds})'`);
+      }
+      vf.push(...fades('fade', f, d));
+      const af = ['aresample=48000', ...fades('afade', f, d)].join(',');
+
+      const seg = `seg_${String(n).padStart(3, '0')}.mp4`;
+      await run(reel.ffmpegPath, ['-y', '-i', segment.video,
+        ...(segment.audio ? ['-i', segment.audio] : ['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo']),
+        '-map', '0:v:0', '-map', '1:a:0', '-vf', vf.join(','), '-af', af, '-t', d.toFixed(3), ...encode, seg], { cwd: workDir });
+      parts.push(seg);
+    }
+
+    fs.writeFileSync(path.join(workDir, 'list.txt'), parts.map((p) => `file '${p}'`).join('\n'));
+    const outAbs = path.resolve(out);
+    fs.mkdirSync(path.dirname(outAbs), { recursive: true });
+    await run(reel.ffmpegPath, ['-y', '-f', 'concat', '-safe', '0', '-i', 'list.txt', '-c', 'copy', '-movflags', '+faststart', outAbs], { cwd: workDir });
+    const total = await durationOf(reel.ffprobePath, outAbs);
+    log(`video: ${outAbs} (${total.toFixed(1)}s)`);
+    return { file: outAbs, seconds: total };
   }
+}
+
+/** The recorded clips of one match (only the highlights with onlyHighlights). */
+export function reelSegments(plan, recording, recordingDir, { onlyHighlights = false } = {}) {
+  return recording.clips
+    .map((rec) => ({ rec, clip: plan.clips.find((c) => c.index === rec.index) }))
+    .filter(({ clip }) => !onlyHighlights || clip?.highlight)
+    .map(({ rec, clip }) => ({
+      video: path.resolve(recordingDir, rec.video),
+      audio: rec.audio ? path.resolve(recordingDir, rec.audio) : null,
+      label: clip ? clipLabel(clip) : null,
+    }));
+}
+
+/**
+ * @param plan clips.json
+ * @param recording recording.json (paths relative to recordingDir)
+ */
+export async function buildReel(plan, recording, { recordingDir, out, reel, log = console.log, onlyHighlights = false }) {
+  const segments = reelSegments(plan, recording, recordingDir, { onlyHighlights });
+  if (!segments.length) {
+    throw new Error(onlyHighlights ? 'None of the recorded clips is a highlight.' : 'Nothing to put in the reel: no clips were recorded.');
+  }
+  return buildVideo({ title: titleLines(plan), segments, workDir: path.join(recordingDir, 'reel-work'), out, reel, log });
 }

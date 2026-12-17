@@ -33,7 +33,7 @@ export async function processShareCode(shareCode, { cfg, state, gc, log = consol
     }
 
     log(`[${matchId}] parsing kills…`);
-    const result = analyseDemo(demoPath, cfg.steamId, cfg.clip);
+    const result = analyseDemo(demoPath, cfg.steamId, cfg.clip, cfg.highlights);
     const out = { matchId, shareCode, matchTime: info.matchTime ?? null, ...result };
     const clipsPath = path.join(dir, 'clips.json');
     fs.writeFileSync(clipsPath, JSON.stringify(out, null, 2));

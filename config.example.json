@@ -15,6 +15,10 @@
     "mergeGapSeconds": 2,
     "includeTeamKills": false
   },
+  "highlights": {
+    "minScore": 10,
+    "weights": {}
+  },
   "autoRender": false,
   "record": {
     "hlaePath": "C:\\Program Files (x86)\\HLAE\\HLAE.exe",
@@ -48,6 +52,7 @@
   "cleanup": {
     "deleteStagedDemo": true,
     "deleteDemoAfterReel": true,
-    "deleteClipsAfterReel": false
+    "deleteClipsAfterReel": false,
+    "keepHighlightClips": true
   }
 }

@@ -9,7 +9,8 @@ import { getNewShareCodes } from './steamApi.js';
 import { GameCoordinator } from './gc.js';
 import { processShareCode } from './pipeline.js';
 import { analyseDemo, listPlayers, readDemo } from './parse.js';
-import { recordTarget, reelTarget, renderTarget } from './record/render.js';
+import { matchPaths, readPlan, recordTarget, reelTarget, renderTarget } from './record/render.js';
+import { buildFragMovie } from './fragmovie.js';
 import { HlaeLink } from './record/hlaeLink.js';
 import { hlaeArgs, writeAgent } from './record/launcher.js';
 import { applyCleanup, formatBytes, parseAge, planCleanup } from './cleanup.js';
@@ -28,12 +29,21 @@ const HELP = `cs2-reel: fetch your CS2 demos and work out which moments to clip
   record  <match id | x.clips.json>   play the demo in CS2 via HLAE and record each clip (Windows)
   reel    <match id | x.clips.json>   join the recorded clips into reel.mp4 (needs ffmpeg)
   render  <match id | x.clips.json>   record, then reel
+          --best: only the highlight clips (reel-best.mp4 for reel and render)
+
+  highlights <match id | x.clips.json | demo.dem> [--steamid ID] [--all]
+          rank a match's clips by score, with why; --all lists clips below the bar too
+  fragmovie [match ids…] [--top N] [--order build|date|score] [--since 30d]
+            [--min-score N] [--title TEXT] [--out file.mp4]
+          the recorded highlights of all matches in one video; build (default) saves the
+          best for last
   hlae-command                        print the HLAE command line, to start CS2 yourself
 
   cleanup [match ids…] [--older-than 30d] [--clips | --all] [--dry-run] [--yes]
           default: delete demos of matches that have a reel, plus leftovers from failed
           runs (raw HLAE takes, reel build files, half downloads, demo copies in CS2's folder)
-          --clips  also the recorded clips (keeps reel.mp4 and clips.json)
+          --clips  also the recorded clips (keeps reel.mp4, clips.json and the highlight
+                   clips; add --include-highlights to delete those too)
           --all    the whole match folder, reel included (asks first unless --yes)
 
   poll and watch also record and build the reel for each new match when autoRender is true
@@ -98,7 +108,14 @@ async function main() {
       clips: { type: 'boolean' },
       all: { type: 'boolean' },
       'dry-run': { type: 'boolean' },
+      'include-highlights': { type: 'boolean' },
       yes: { type: 'boolean', short: 'y' },
+      best: { type: 'boolean' },
+      top: { type: 'string' },
+      order: { type: 'string' },
+      since: { type: 'string' },
+      'min-score': { type: 'string' },
+      title: { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
   });
@@ -122,7 +139,7 @@ async function main() {
       if (!arg) throw new Error('Usage: parse <demo.dem> [--steamid ID]');
       const steamId = values.steamid ?? cfg.steamId;
       if (!steamId) throw new Error('Pass --steamid or set steamId in config.json.');
-      const result = analyseDemo(arg, steamId, cfg.clip);
+      const result = analyseDemo(arg, steamId, cfg.clip, cfg.highlights);
       const out = values.out ?? path.join(path.dirname(arg), `${path.basename(arg, '.dem')}.clips.json`);
       fs.writeFileSync(out, JSON.stringify(result, null, 2));
       printClips(result);
@@ -150,15 +167,45 @@ async function main() {
     }
 
     case 'record':
-      await recordTarget(need(arg, 'record <match id | clips.json>'), cfg);
+      await recordTarget(need(arg, 'record <match id | clips.json>'), cfg, { onlyHighlights: values.best });
       return;
 
     case 'reel':
-      await reelTarget(need(arg, 'reel <match id | clips.json>'), cfg);
+      await reelTarget(need(arg, 'reel <match id | clips.json>'), cfg, { onlyHighlights: values.best });
       return;
 
+    case 'highlights': {
+      need(arg, 'highlights <match id | clips.json | demo.dem>');
+      let plan;
+      if (arg.endsWith('.dem')) {
+        const steamId = values.steamid ?? cfg.steamId;
+        if (!steamId) throw new Error('Pass --steamid or set steamId in config.json.');
+        plan = analyseDemo(arg, steamId, cfg.clip, cfg.highlights);
+      } else {
+        plan = readPlan(matchPaths(arg, cfg).clipsPath, cfg);
+      }
+      printHighlights(plan, { all: values.all, minScore: cfg.highlights.minScore });
+      return;
+    }
+
+    case 'fragmovie': {
+      const order = values.order ?? 'build';
+      if (!['build', 'date', 'score'].includes(order)) throw new Error('--order is build, date or score.');
+      const { file, clips, seconds } = await buildFragMovie(cfg, {
+        matchIds: [arg, ...moreArgs].filter(Boolean),
+        top: values.top ? Number(values.top) : undefined,
+        order,
+        sinceMs: values.since ? parseAge(values.since) : undefined,
+        minScore: values['min-score'] != null ? Number(values['min-score']) : undefined,
+        title: values.title,
+        out: values.out,
+      });
+      console.log(`done: ${file} (${clips} clips, ${seconds.toFixed(0)}s)`);
+      return;
+    }
+
     case 'render': {
-      const { file } = await renderTarget(need(arg, 'render <match id | clips.json>'), cfg);
+      const { file } = await renderTarget(need(arg, 'render <match id | clips.json>'), cfg, { onlyHighlights: values.best });
       console.log(`done: ${file}`);
       return;
     }
@@ -171,6 +218,7 @@ async function main() {
         matchIds: [arg, ...moreArgs].filter(Boolean),
         olderThanMs: values['older-than'] ? parseAge(values['older-than']) : undefined,
         level,
+        keepHighlights: !values['include-highlights'],
       });
 
       for (const it of plan.items) console.log(`${formatBytes(it.bytes).padStart(9)}  ${it.reason.padEnd(30)}  ${it.path}`);
@@ -233,6 +281,22 @@ function need(arg, usage) {
   return arg;
 }
 
+function printHighlights(plan, { all, minScore }) {
+  const ranked = [...plan.clips].sort((a, b) => b.score - a.score || a.index - b.index);
+  const shown = all ? ranked : ranked.filter((c) => c.highlight);
+  console.log(`${plan.player.name} on ${plan.map}: ${plan.summary.highlights} highlight clip(s) of ${plan.clips.length} (bar: ${minScore} points)\n`);
+  for (const c of shown) {
+    const mark = c.highlight ? '★' : ' ';
+    console.log(`${mark} ${String(c.score).padStart(3)}  clip ${c.index}, round ${c.round}  ${c.tags.join(' ')}`);
+    const why = c.reasons.map((r) => `${r.points > 0 ? '+' : ''}${r.points} ${r.why}`).join(', ');
+    console.log(`        ${why}${c.highlightReason ? `  (in: ${c.highlightReason})` : ''}`);
+  }
+  if (!all && ranked.length > shown.length) {
+    const next = ranked.find((c) => !c.highlight);
+    console.log(`\n${ranked.length - shown.length} more below the bar (best: ${next.score} points). --all lists them.`);
+  }
+}
+
 function printClips(r) {
   const s = r.summary;
   console.log(`${r.player.name} on ${r.map}: ${s.kills} kills (${s.headshots} HS) in ${s.rounds} rounds`);
@@ -245,8 +309,10 @@ function printClips(r) {
       secs: c.durationSeconds,
       kills: c.kills.map((k) => `${k.weapon}${k.headshot ? '(hs)' : ''} → ${k.victim}`).join(', '),
       tags: c.tags.join(' '),
+      score: `${c.score}${c.highlight ? ' ★' : ''}`,
     })),
   );
+  if (r.summary.highlights != null) console.log(`★ highlight: ${r.summary.highlights} clip(s). "highlights" shows why.`);
 }
 
 main()
