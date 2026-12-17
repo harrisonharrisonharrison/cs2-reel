@@ -7,7 +7,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { loadConfig } from '../src/config.js';
 import { HlaeLink } from '../src/record/hlaeLink.js';
-import { recordMatch } from '../src/record/recorder.js';
+import { formatDuration, recordMatch } from '../src/record/recorder.js';
 import { buildReel, clipLabel } from '../src/record/reel.js';
 import { hlaeArgs } from '../src/record/launcher.js';
 import { FakeCs2 } from './helpers/fakeCs2.js';
@@ -56,6 +56,13 @@ test('records every clip on its ticks, then builds the reel', { timeout: 120_000
     const lines = [];
     const manifest = await recordMatch(p, { cfg, outDir, link, launch: (opts) => game.start(opts), log: (l) => lines.push(l) });
     assert.ok(lines.some((l) => l.startsWith('clip 3/3 (#3, round 2')), 'progress counts this recording');
+    const footage = (384 + 448 + 256) / 64;
+    assert.equal(manifest.footageSeconds, footage);
+    assert.ok(manifest.recordSeconds > 0 && manifest.clips.every((c) => c.recordSeconds >= 0));
+    assert.ok(lines.includes(`recording 3 clips, ${formatDuration(footage)} of game time`));
+    assert.match(lines.find((l) => l.startsWith('clip 1/3') && l.includes('done in')), /done in \d+s · \d+s so far · about \d+s left$/);
+    assert.match(lines.find((l) => l.startsWith('clip 3/3') && l.includes('done in')), /so far$/, 'nothing left after the last clip');
+    assert.match(lines.at(-1), /^recorded 3 clips \(17s of game time\) in \d+s → /);
 
     assert.equal(manifest.clips.length, 3);
     for (const [i, rec] of manifest.clips.entries()) {
@@ -197,4 +204,10 @@ test('camera moves: the agent flies the shots and hands over to first person at 
     await link.close();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('durations read like 1m15s', () => {
+  assert.equal(formatDuration(9.4), '9s');
+  assert.equal(formatDuration(75), '1m15s');
+  assert.equal(formatDuration(3725), '1h02m05s');
 });

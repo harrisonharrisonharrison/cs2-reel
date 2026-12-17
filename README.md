@@ -119,6 +119,21 @@ What happens:
 
 If CS2 is already open with the agent connected, `record` uses it instead of starting another.
 Run `node src/cli.js hlae-command` to print the launch command and start it yourself.
+
+**How long it takes.** `record` says how much game time it's about to record, then after each clip
+how long that clip took, the time so far and about how long is left (worked out from how fast
+the clips so far went, so the guess settles after the first two or three):
+
+```
+recording 12 clips, 1m48s of game time
+clip 1/12 (#2, round 2, ticks 12141-12965): done in 1m20s · 1m20s so far · about 14m40s left
+…
+recorded 12 clips (1m48s of game time) in 16m02s → data/matches/…/recording
+```
+
+At 240 fps expect several minutes of recording for every minute of game time; it depends on your
+PC. `recording.json` keeps the times: `recordSeconds` for the whole run (launching CS2 and
+loading the demo included), `footageSeconds`, and `recordSeconds` on each clip.
 **Stretched 4:3.** To record in 4:3 and get the stretched look in a 16:9 reel, set the recording
 to a 4:3 resolution and turn on `reel.stretch`:
 

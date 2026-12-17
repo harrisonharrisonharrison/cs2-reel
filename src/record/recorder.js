@@ -11,6 +11,17 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const fwd = (p) => p.replaceAll('\\', '/');
 const VIDEO_RE = /^video\.(mp4|mov|avi|mkv)$/i;
 
+/** 75 → "1m15s", 3725 → "1h02m05s", 9.4 → "9s" */
+export function formatDuration(seconds) {
+  const s = Math.max(0, Math.round(seconds));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const pad = (n) => String(n).padStart(2, '0');
+  if (h) return `${h}h${pad(m)}m${pad(s % 60)}s`;
+  if (m) return `${m}m${pad(s % 60)}s`;
+  return `${s}s`;
+}
+
 function findFile(dir, re) {
   if (!dir || !fs.existsSync(dir)) return null;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -79,6 +90,7 @@ export function setupCommands(record, takesDir) {
 export async function recordMatch(plan, { cfg, outDir, link, launch, stage = stageDemo, log = console.log, cameras }) {
   const record = cfg.record;
   const tickRate = plan.tickRate ?? 64;
+  const startedAt = Date.now();
   const ownLink = !link;
   link ??= await new HlaeLink({ port: record.port }).listen();
   launch ??= (opts) => launchGame(record, opts);
@@ -135,7 +147,18 @@ export async function recordMatch(plan, { cfg, outDir, link, launch, stage = sta
     // 2. Each clip: seek a little before it, play, record between its ticks.
     const preroll = Math.round(record.prerollSeconds * tickRate);
     const results = [];
+    // game time to record per clip (lead-ins and pull-outs included), for the time left
+    const footage = plan.clips.map((c) => {
+      const p = cameras.get(c.index);
+      const ticks = p?.shots.length ? p.recordEndTick - p.recordStartTick : c.endTick - c.startTick;
+      return ticks / tickRate;
+    });
+    const totalFootage = footage.reduce((a, b) => a + b, 0);
+    log(`recording ${plan.clips.length} clips, ${formatDuration(totalFootage)} of game time`);
+    const clipsStartedAt = Date.now();
+    let doneFootage = 0;
     for (const [n, clip] of plan.clips.entries()) {
+      const clipStartedAt = Date.now();
       // position in this recording, then the clip's own number from clips.json (its file name)
       const planned = cameras.get(clip.index);
       const cam = planned?.shots.length ? planned : null;
@@ -191,12 +214,26 @@ export async function recordMatch(plan, { cfg, outDir, link, launch, stage = sta
       }
       const entry = { index: clip.index, video: path.basename(videoOut), audio: audioOut && path.basename(audioOut), startedAtTick, endedAtTick, takeFolder };
       if (cam) entry.camera = { moves: cam.moves, slow: cam.slow };
+      entry.recordSeconds = +((Date.now() - clipStartedAt) / 1000).toFixed(1);
       results.push(entry);
+
+      doneFootage += footage[n];
+      const spent = (Date.now() - clipsStartedAt) / 1000;
+      const left = n + 1 < plan.clips.length && doneFootage > 0 ? spent * ((totalFootage - doneFootage) / doneFootage) : 0;
+      log(`${label}: done in ${formatDuration(entry.recordSeconds)} · ${formatDuration(spent)} so far${left ? ` · about ${formatDuration(left)} left` : ''}`);
     }
 
-    const manifest = { matchId: plan.matchId ?? null, recordedAt: new Date().toISOString(), fps: record.fps, clips: results };
+    const recordSeconds = +((Date.now() - startedAt) / 1000).toFixed(1);
+    const manifest = {
+      matchId: plan.matchId ?? null,
+      recordedAt: new Date().toISOString(),
+      fps: record.fps,
+      recordSeconds, // wall time for the whole run: launch, loading, seeking and every clip
+      footageSeconds: +totalFootage.toFixed(2),
+      clips: results,
+    };
     fs.writeFileSync(path.join(outDir, 'recording.json'), JSON.stringify(manifest, null, 2));
-    log(`recorded ${results.length} clips → ${outDir}`);
+    log(`recorded ${results.length} clips (${formatDuration(totalFootage)} of game time) in ${formatDuration(recordSeconds)} → ${outDir}`);
     return manifest;
   } finally {
     if (cameras.size && link.connected) await link.request('camera', { program: null }).catch(() => {});
