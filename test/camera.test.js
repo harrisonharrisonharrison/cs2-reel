@@ -1,7 +1,8 @@
 // Camera move planning (src/record/camera.js) on made-up tracks.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DEFAULT_CAMERA, Track, keepNearPath, planCameras } from '../src/record/camera.js';
+import { DEFAULT_CAMERA, Track, cameraChoice, cameraTag, keepNearPath, planCameras } from '../src/record/camera.js';
+import { rescorePlan } from '../src/highlights.js';
 
 const ME = '1';
 const VICTIM = '2';
@@ -113,4 +114,64 @@ test('camera off, or clips that are not highlights, get no moves', () => {
   assert.equal(planCameras(plan([clip(1, 1, 640)]), { camera: cam({ enabled: false }), roundEvents }, { tracks: t }).size, 0);
   const plain = { ...clip(1, 1, 640), highlight: false };
   assert.equal(planCameras(plan([plain]), { camera: cam(), roundEvents }, { tracks: t }).size, 0);
+});
+
+test('clips.json "camera" picks the moves, over the score and the rotation', () => {
+  const t = tracks();
+  const opts = { camera: cam(), roundEvents };
+  const clips = [
+    { ...clip(1, 1, 640), camera: 'none' },
+    { ...clip(2, 2, 5640), highlight: false, score: 2, camera: ['orbit', 'pullOut'] },
+    { ...clip(3, 3, 10640), camera: 'bulletCam' }, // an AK headshot: no bullet-cam tag, but asked for
+    clip(4, 4, 15640),
+  ];
+  const cams = planCameras(plan(clips), opts, { tracks: t });
+  assert.equal(cams.has(1), false, '"none" keeps it first person');
+  assert.deepEqual(cams.get(2).moves, ['orbit', 'pullOut'], 'chosen moves even below the bar');
+  assert.equal(cams.get(2).source, 'clips.json');
+  assert.deepEqual(cams.get(3).moves, ['bulletCam'], 'no lead-in unless chosen');
+  assert.deepEqual(cams.get(4).moves, ['flyIn'], 'automatic clips start the rotation as usual');
+  assert.equal(cams.get(4).source, 'auto');
+});
+
+test('a chosen move that does not fit is reported', () => {
+  const c = planCameras(plan([{ ...clip(1, 1, 640), camera: ['chase', 'pullOut'] }]), { camera: cam(), roundEvents }, { tracks: tracks({ walk: 0 }) }).get(1);
+  assert.deepEqual(c.moves, ['pullOut']);
+  assert.deepEqual(c.missing, ['chase']);
+  assert.equal(cameraTag({ camera: ['chase', 'pullOut'] }, c), "[cam: pullOut; chase doesn't fit (clips.json)]");
+});
+
+test('camera choices: values and tags', () => {
+  assert.equal(cameraChoice({}), null);
+  assert.equal(cameraChoice({ camera: 'auto' }), null);
+  assert.deepEqual(cameraChoice({ camera: 'none' }), []);
+  assert.deepEqual(cameraChoice({ camera: false }), []);
+  assert.deepEqual(cameraChoice({ camera: [] }), []);
+  assert.deepEqual(cameraChoice({ camera: 'orbit' }), ['orbit']);
+  assert.throws(() => cameraChoice({ index: 4, camera: ['orbt'] }), /clip 4: unknown camera move "orbt"/);
+
+  assert.equal(cameraTag({}, undefined), '');
+  assert.equal(cameraTag({}, { moves: ['flyIn', 'bulletCam'], missing: [], source: 'auto' }), '[cam: flyIn, bulletCam]');
+  assert.equal(cameraTag({ camera: 'none' }, undefined), '[cam: none (clips.json)]');
+  assert.equal(cameraTag({ camera: 'orbit' }, { moves: ['orbit'], missing: [], source: 'clips.json' }), '[cam: orbit (clips.json)]');
+});
+
+test('rescoring keeps the camera choice', () => {
+  const p = { tickRate: 64, clips: [{ ...clip(1, 1, 640), camera: ['orbit'] }] };
+  assert.deepEqual(rescorePlan(p).clips[0].camera, ['orbit']);
+});
+
+test('parsing a match again keeps the camera choices made in clips.json', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { keepCameraChoices } = await import('../src/pipeline.js');
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'cs2reel-cam-')), 'clips.json');
+  fs.writeFileSync(file, JSON.stringify({ clips: [{ ...clip(1, 1, 640), camera: 'orbit' }, clip(2, 2, 5640)] }));
+  // new clip windows (other settings), same kills
+  const fresh = [{ ...clip(1, 1, 600), kills: clip(1, 1, 640).kills }, clip(2, 2, 5640)];
+  assert.equal(keepCameraChoices(file, fresh), 1);
+  assert.equal(fresh[0].camera, 'orbit');
+  assert.equal(fresh[1].camera, undefined);
+  fs.rmSync(path.dirname(file), { recursive: true });
 });

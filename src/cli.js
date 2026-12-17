@@ -11,6 +11,7 @@ import { processShareCode } from './pipeline.js';
 import { analyseDemo, listPlayers, readDemo } from './parse.js';
 import { matchPaths, readPlan, recordTarget, reelTarget, renderTarget } from './record/render.js';
 import { buildFragMovie } from './fragmovie.js';
+import { cameraTag, checkCameraChoices, planCameras } from './record/camera.js';
 import { HlaeLink } from './record/hlaeLink.js';
 import { hlaeArgs, writeAgent } from './record/launcher.js';
 import { applyCleanup, formatBytes, parseAge, planCleanup } from './cleanup.js';
@@ -32,7 +33,8 @@ const HELP = `cs2-reel: fetch your CS2 demos and work out which moments to clip
           --best: only the highlight clips (reel-best.mp4 for reel and render)
 
   highlights <match id | x.clips.json | demo.dem> [--steamid ID] [--all]
-          rank a match's clips by score, with why; --all lists clips below the bar too
+          rank a match's clips by score, with why, and the camera moves each gets [cam: …];
+          --all lists clips below the bar too. Choose moves with "camera" in clips.json
   fragmovie [match ids…] [--top N] [--order build|date|score] [--since 30d]
             [--min-score N] [--title TEXT] [--out file.mp4]
           the recorded highlights of all matches in one video; build (default) saves the
@@ -184,7 +186,7 @@ async function main() {
       } else {
         plan = readPlan(matchPaths(arg, cfg).clipsPath, cfg);
       }
-      printHighlights(plan, { all: values.all, minScore: cfg.highlights.minScore });
+      printHighlights(plan, { all: values.all, minScore: cfg.highlights.minScore, ...listCameras(plan, cfg) });
       return;
     }
 
@@ -281,13 +283,22 @@ function need(arg, usage) {
   return arg;
 }
 
-function printHighlights(plan, { all, minScore }) {
+/** The camera moves recording would use, for the "highlights" listing. */
+function listCameras(plan, cfg) {
+  checkCameraChoices(plan);
+  if (!cfg.camera?.enabled) return { cameras: new Map(), cameraNote: 'Camera moves are off (camera.enabled in config.json).' };
+  if (!fs.existsSync(plan.demo)) return { cameras: new Map(), cameraNote: `Camera moves can't be planned: the demo ${plan.demo} is gone.` };
+  return { cameras: planCameras(plan, { camera: cfg.camera, highlights: cfg.highlights }) };
+}
+
+function printHighlights(plan, { all, minScore, cameras = new Map(), cameraNote }) {
   const ranked = [...plan.clips].sort((a, b) => b.score - a.score || a.index - b.index);
   const shown = all ? ranked : ranked.filter((c) => c.highlight);
   console.log(`${plan.player.name} on ${plan.map}: ${plan.summary.highlights} highlight clip(s) of ${plan.clips.length} (bar: ${minScore} points)\n`);
   for (const c of shown) {
     const mark = c.highlight ? '★' : ' ';
-    console.log(`${mark} ${String(c.score).padStart(3)}  clip ${c.index}, round ${c.round}  ${c.tags.join(' ')}`);
+    const cam = cameraNote ? '' : cameraTag(c, cameras.get(c.index));
+    console.log(`${mark} ${String(c.score).padStart(3)}  clip ${c.index}, round ${c.round}  ${c.tags.join(' ')}${cam ? `  ${cam}` : ''}`);
     const why = c.reasons.map((r) => `${r.points > 0 ? '+' : ''}${r.points} ${r.why}`).join(', ');
     console.log(`        ${why}${c.highlightReason ? `  (in: ${c.highlightReason})` : ''}`);
   }
@@ -295,6 +306,7 @@ function printHighlights(plan, { all, minScore }) {
     const next = ranked.find((c) => !c.highlight);
     console.log(`\n${ranked.length - shown.length} more below the bar (best: ${next.score} points). --all lists them.`);
   }
+  console.log(`\n${cameraNote ?? 'Choose a clip\'s camera moves with "camera" in clips.json: "auto", "none", or moves like ["orbit", "pullOut"].'}`);
 }
 
 function printClips(r) {

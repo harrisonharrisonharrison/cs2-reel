@@ -82,6 +82,7 @@ How clips are built (change these under `clip` in the config):
 - A window never starts before freeze time ends, and never runs into the next round.
 - Warmup kills, suicides and team kills (unless `includeTeamKills`) are left out.
 - Tags: `2K`/`3K`/`4K`/`ACE` (your kills that round), `HS` (every kill in the clip a headshot), `NOSCOPE`, `WALLBANG`, `SMOKE`.
+- You can add `"camera"` to a clip to choose its camera moves (see Camera moves).
 
 ## Recording the reel (Windows)
 
@@ -267,6 +268,39 @@ Settings, under `camera` (every setting is in `src/record/camera.js`):
   "pullOut": { "enabled": true, "minScore": 15 }
 }
 ```
+
+### Choosing the moves for a clip
+
+`highlights <match>` shows which moves each clip will get, as a `[cam: …]` tag after its tags:
+
+```
+★  13  clip 8, round 7  3K NOSCOPE LOW HP  [cam: flyIn, bulletCam]
+★  11  clip 9, round 7  3K HS LOW HP  [cam: orbit, pullOut (clips.json)]
+★   9  clip 7, round 7  3K LOW HP  [cam: none (clips.json)]
+    5  clip 1, round 1  HS ONE TAP ENTRY  [cam: chase; bulletCam doesn't fit (clips.json)]
+```
+
+No tag means first person all the way. To choose a clip's moves yourself, add `"camera"` to that
+clip in the match's `clips.json` (`data/matches/<match id>/clips.json`):
+
+| `"camera"` | Moves |
+|---|---|
+| missing, or `"auto"` | chosen automatically, as above |
+| `"none"` | none: first person all the way |
+| `"orbit"` | exactly this one |
+| `["flyIn", "bulletCam", "pullOut"]` | exactly these: a lead-in (the first of the four that fits), the bullet cam, the pull-out |
+
+```jsonc
+{ "index": 9, "round": 7, "startTick": 43712, …, "camera": ["orbit", "pullOut"] }
+```
+
+A choice made in `clips.json` wins over the automatic rules: the bullet cam can be used on any kill
+(not only one taps, long shots and no-scopes) and the pull-out after any clip, whatever its score.
+It still needs the moment to fit (the bullet cam needs a victim more than 150 units away and no
+wall in between; a chase needs you to have walked), so check `highlights` after editing: a
+chosen move that doesn't fit shows as "doesn't fit". A misspelled move stops `record` before
+the game starts. Choosing moves doesn't make a clip a highlight: `--best` still records only
+highlights. The choices survive fetching the match again.
 
 `"leadInMoves": ["flyIn"]` uses the fly-in every time; `"enabled": false` records every clip in
 first person as before. If the spectator modes are numbered differently in your CS2 build (the

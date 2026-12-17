@@ -5,7 +5,7 @@ import path from 'node:path';
 import { HlaeLink } from './hlaeLink.js';
 import { cs2Paths, launchGame, playdemoCommand, stageDemo, writeAgent } from './launcher.js';
 import { removeWithRetry, sweepStagedDemos } from '../cleanup.js';
-import { planCameras } from './camera.js';
+import { checkCameraChoices, planCameras } from './camera.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const fwd = (p) => p.replaceAll('\\', '/');
@@ -92,9 +92,14 @@ export async function recordMatch(plan, { cfg, outDir, link, launch, stage = sta
   const stagedFile = path.join(cs2Paths(record.cs2Path).csgoDir, `${demoArg}.dem`);
   const camera = cfg.camera;
   if (!cameras && camera?.enabled) {
+    checkCameraChoices(plan); // a typo in clips.json stops here, before the game starts
     try {
       cameras = planCameras(plan, { camera, highlights: cfg.highlights });
-      if (cameras.size) log(`camera moves planned for ${cameras.size} clip(s)`);
+      const planned = [...cameras.values()].filter((c) => c.shots.length).length;
+      if (planned) log(`camera moves planned for ${planned} clip(s)`);
+      for (const [index, c] of cameras) {
+        if (c.missing?.length) log(`clip #${index}: ${c.missing.join(', ')} from clips.json didn't fit this moment (see "highlights")`);
+      }
     } catch (err) {
       log(`camera moves skipped: ${err.message}`);
     }
@@ -132,7 +137,8 @@ export async function recordMatch(plan, { cfg, outDir, link, launch, stage = sta
     const results = [];
     for (const [n, clip] of plan.clips.entries()) {
       // position in this recording, then the clip's own number from clips.json (its file name)
-      const cam = cameras.get(clip.index);
+      const planned = cameras.get(clip.index);
+      const cam = planned?.shots.length ? planned : null;
       const recStart = cam?.recordStartTick ?? clip.startTick;
       const recEnd = cam?.recordEndTick ?? clip.endTick;
       const label = `clip ${n + 1}/${plan.clips.length} (#${clip.index}, round ${clip.round}, ticks ${recStart}-${recEnd})`;

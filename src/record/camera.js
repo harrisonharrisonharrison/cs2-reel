@@ -289,15 +289,44 @@ export function pullOut(track, K, cam, tickRate, limitTick) {
   };
 }
 
+// ---------- choosing moves in clips.json ----------
+export const MOVES = ['flyIn', 'chase', 'orbit', 'reverseChase', 'bulletCam', 'pullOut'];
+const OFF = new Set(['none', 'off', 'firstPerson']);
+
+/**
+ * A clip's "camera" field in clips.json: missing or "auto" lets the planner choose; "none" (or
+ * false, or []) means no moves; a move name or a list of them means exactly those.
+ * Returns null for automatic, else the list of moves (empty for none).
+ */
+export function cameraChoice(clip) {
+  const v = clip.camera;
+  if (v === undefined || v === null || v === 'auto' || v === true) return null;
+  if (v === false) return [];
+  const list = Array.isArray(v) ? v : [v];
+  if (list.length === 1 && OFF.has(list[0])) return [];
+  for (const m of list) {
+    if (!MOVES.includes(m)) {
+      throw new Error(`clips.json, clip ${clip.index}: unknown camera move ${JSON.stringify(m)}. Use "auto", "none" or any of: ${MOVES.join(', ')}.`);
+    }
+  }
+  return [...new Set(list)];
+}
+
+/** Checks every clip's "camera" field, so a typo stops the recording before it starts. */
+export function checkCameraChoices(plan) {
+  for (const clip of plan.clips) cameraChoice(clip);
+}
+
 // ---------- planning a clip ----------
-function bulletCamKill(clip, cam, highlights) {
-  if (!cam.bulletCam.enabled) return null;
+function bulletCamKill(clip, cam, highlights, force = false) {
+  if (!cam.bulletCam.enabled && !force) return null;
   const { weights = {}, ...rules } = highlights ?? {};
   const w = { ...DEFAULT_WEIGHTS, ...weights };
   const r = { ...DEFAULT_RULES, ...rules };
   const wanted = new Set(cam.bulletCam.tags);
   const candidates = clip.kills.filter((k) => {
     if (k.wallbang) return false; // the bullet went through a wall: so would the camera
+    if (force) return true;
     const tags = killPoints(k, k.context ?? {}, w, r).map(([, , tag]) => tag);
     return tags.some((t) => wanted.has(t));
   });
@@ -309,7 +338,7 @@ function bulletCamKill(clip, cam, highlights) {
  * The camera plan for one clip: when recording starts and ends, the shots for the agent, and the
  * slow-motion stretches the bullet cam needs.
  */
-export function planClipCamera(clip, { track, victims, leadIn, cam, tickRate = TICK_RATE, roundStartTick = 0, nextRoundTick = Infinity, highlights }) {
+export function planClipCamera(clip, { track, victims, leadIn, cam, tickRate = TICK_RATE, roundStartTick = 0, nextRoundTick = Infinity, highlights, bullet = 'auto', pull = 'auto' }) {
   const shots = [];
   const slow = [];
   const moves = [];
@@ -331,7 +360,7 @@ export function planClipCamera(clip, { track, victims, leadIn, cam, tickRate = T
     }
   }
 
-  const bk = bulletCamKill(clip, cam, highlights);
+  const bk = bullet === 'off' ? null : bulletCamKill(clip, cam, highlights, bullet === 'force');
   if (bk && victims.get(bk.victimSteamId)) {
     const shot = bulletCam(track, victims.get(bk.victimSteamId), bk.tick, cam, tickRate);
     if (shot && shot.start >= recordStartTick) {
@@ -343,7 +372,8 @@ export function planClipCamera(clip, { track, victims, leadIn, cam, tickRate = T
     }
   }
 
-  if (cam.pullOut.enabled && (clip.score ?? 0) >= cam.pullOut.minScore && clip.kills.length) {
+  const wantPull = pull === 'force' || (pull === 'auto' && cam.pullOut.enabled && (clip.score ?? 0) >= cam.pullOut.minScore);
+  if (wantPull && clip.kills.length) {
     const last = clip.kills.at(-1).tick;
     const shot = pullOut(track, last, cam, tickRate, nextRoundTick - 1);
     if (shot && !shots.some((s) => s.end > shot.start)) {
@@ -372,7 +402,9 @@ export function readTracks(demoPath, ranges, steamIds) {
 
 /**
  * Camera plans for the clips of a match: Map of clip index → plan. Lead-in moves are handed out
- * in turn (camera.leadInMoves), each clip taking the next one that fits.
+ * in turn (camera.leadInMoves), each clip taking the next one that fits; a clip whose "camera"
+ * field in clips.json names its moves gets those instead. Each plan says where its moves came
+ * from (source "auto" or "clips.json") and which chosen moves didn't fit (missing).
  */
 export function planCameras(plan, { camera, highlights, roundEvents }, { tracks } = {}) {
   const cam = { ...DEFAULT_CAMERA, ...camera };
@@ -380,7 +412,11 @@ export function planCameras(plan, { camera, highlights, roundEvents }, { tracks 
   const out = new Map();
   if (!cam.enabled) return out;
   const tickRate = plan.tickRate ?? TICK_RATE;
-  const clips = plan.clips.filter((c) => !cam.onlyHighlights || c.highlight);
+  const chosen = new Map(plan.clips.map((c) => [c.index, cameraChoice(c)]));
+  const clips = plan.clips.filter((c) => {
+    const choice = chosen.get(c.index);
+    return choice ? choice.length > 0 : !cam.onlyHighlights || c.highlight;
+  });
   if (!clips.length) return out;
 
   roundEvents ??= demoparser.parseEvents(plan.demo, ['round_start']);
@@ -394,27 +430,62 @@ export function planCameras(plan, { camera, highlights, roundEvents }, { tracks 
   const track = tracks.get(plan.player.steamId);
   if (!track) return out;
 
-  const moves = cam.leadInMoves.filter((m) => LEAD_INS[m]);
+  const rotation = cam.leadInMoves.filter((m) => LEAD_INS[m]);
   let turn = 0;
-  let lastRound = null;
+  const roundsWithLeadIn = new Set();
   for (const clip of clips) {
     const roundStartTick = starts.filter((t) => t <= clip.startTick).at(-1) ?? 0;
     const nextRoundTick = starts.find((t) => t > clip.startTick) ?? Infinity;
-    // one lead-in per round: the later clips of a multi-kill carry straight on
+    const base = { track, victims: tracks, cam, tickRate, roundStartTick, nextRoundTick, highlights };
+    const choice = chosen.get(clip.index);
     let result = null;
-    if (clip.round !== lastRound) {
-      for (let i = 0; i < moves.length && !result?.moves.length; i++) {
-        const leadIn = moves[(turn + i) % moves.length];
-        const r = planClipCamera(clip, { track, victims: tracks, leadIn, cam, tickRate, roundStartTick, nextRoundTick, highlights });
+
+    if (choice) {
+      // chosen in clips.json: exactly these moves, whatever the score or the rotation
+      const opts = { ...base, bullet: choice.includes('bulletCam') ? 'force' : 'off', pull: choice.includes('pullOut') ? 'force' : 'off' };
+      for (const leadIn of choice.filter((m) => LEAD_INS[m])) {
+        const r = planClipCamera(clip, { ...opts, leadIn });
         if (r.moves.includes(leadIn)) {
           result = r;
-          turn = (turn + i + 1) % moves.length;
+          break;
         }
       }
+      result ??= planClipCamera(clip, { ...opts, leadIn: null });
+      result.source = 'clips.json';
+      result.missing = choice.filter((m) => !result.moves.includes(m));
+    } else {
+      // one lead-in per round: the later clips of a multi-kill carry straight on
+      if (!roundsWithLeadIn.has(clip.round)) {
+        for (let i = 0; i < rotation.length && !result; i++) {
+          const leadIn = rotation[(turn + i) % rotation.length];
+          const r = planClipCamera(clip, { ...base, leadIn });
+          if (r.moves.includes(leadIn)) {
+            result = r;
+            turn = (turn + i + 1) % rotation.length;
+          }
+        }
+      }
+      result ??= planClipCamera(clip, { ...base, leadIn: null });
+      result.source = 'auto';
+      result.missing = [];
     }
-    result ??= planClipCamera(clip, { track, victims: tracks, leadIn: null, cam, tickRate, roundStartTick, nextRoundTick, highlights });
-    lastRound = clip.round;
-    if (result.shots.length) out.set(clip.index, result);
+    if (result.moves.some((m) => LEAD_INS[m])) roundsWithLeadIn.add(clip.round);
+    if (result.shots.length || result.missing.length) out.set(clip.index, result);
   }
   return out;
+}
+
+/**
+ * The camera tag "highlights" prints for a clip: the moves it gets, "(clips.json)" when they were
+ * chosen there, and chosen moves that don't fit. Empty when the clip stays in first person by default.
+ */
+export function cameraTag(clip, planned) {
+  const choice = cameraChoice(clip);
+  if (choice && !choice.length) return '[cam: none (clips.json)]';
+  if (!planned) return choice ? `[cam: ${choice.join(', ')} don't fit (clips.json)]` : '';
+  const parts = [];
+  if (planned.moves.length) parts.push(planned.moves.join(', '));
+  if (planned.missing?.length) parts.push(`${planned.missing.join(', ')} ${planned.missing.length > 1 ? "don't" : "doesn't"} fit`);
+  if (!parts.length) return '';
+  return `[cam: ${parts.join('; ')}${planned.source === 'clips.json' ? ' (clips.json)' : ''}]`;
 }

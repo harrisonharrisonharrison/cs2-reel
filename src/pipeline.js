@@ -36,6 +36,7 @@ export async function processShareCode(shareCode, { cfg, state, gc, log = consol
     const result = analyseDemo(demoPath, cfg.steamId, cfg.clip, cfg.highlights);
     const out = { matchId, shareCode, matchTime: info.matchTime ?? null, ...result };
     const clipsPath = path.join(dir, 'clips.json');
+    keepCameraChoices(clipsPath, out.clips);
     fs.writeFileSync(clipsPath, JSON.stringify(out, null, 2));
 
     state.updateMatch(matchId, { status: 'parsed', map: result.map, summary: result.summary, clipsPath });
@@ -45,4 +46,28 @@ export async function processShareCode(shareCode, { cfg, state, gc, log = consol
     state.updateMatch(matchId, { status: 'failed', error: err.message });
     throw err;
   }
+}
+
+/**
+ * Camera moves chosen by hand in an existing clips.json ("camera" on a clip) survive parsing the
+ * match again: they go to the new clip holding the same kills.
+ */
+export function keepCameraChoices(clipsPath, clips) {
+  let old;
+  try {
+    old = JSON.parse(fs.readFileSync(clipsPath, 'utf8'));
+  } catch {
+    return 0;
+  }
+  let kept = 0;
+  for (const prev of old.clips ?? []) {
+    if (prev.camera === undefined) continue;
+    const ticks = new Set((prev.kills ?? []).map((k) => k.tick));
+    const now = clips.find((c) => c.camera === undefined && c.kills.some((k) => ticks.has(k.tick)));
+    if (now) {
+      now.camera = prev.camera;
+      kept++;
+    }
+  }
+  return kept;
 }
