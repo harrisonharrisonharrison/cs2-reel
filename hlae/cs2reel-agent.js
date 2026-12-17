@@ -7,6 +7,8 @@
 //   status {}               reply {tick, playing, paused, demo, observed}
 //   at     {tick, cmds}     run cmds on the first frame the demo reaches tick, reply {tick}
 //   lock   {steamId|null}   keep spectating this player (reply {index})
+//   camera {program|null}    camera moves to play: {steamId, tickRate, freeMode, eyeMode, shots}
+//                            shots: [{start, end, blendIn, blendOut, keys: [[tick, x, y, z, pitch, yaw], …]}]
 // Events out: {event: 'hello'|'recordStart'|'recordEnd', ...}
 {
 	const ID = 'cs2-reel-agent';
@@ -23,6 +25,11 @@
 	let sending = false;
 	let triggers = [];
 	let lockSteamId = null;
+
+	// camera moves
+	let program = null;
+	let override = null; // {shot} while a shot plays, {handover: frames} while going back to first person
+	let tickOffset = null;
 
 	function log(msg) {
 		mirv.message('[cs2-reel] ' + msg + '\n');
@@ -103,10 +110,127 @@
 	}
 
 	function enforceLock() {
-		if (lockSteamId === null) return null;
+		if (lockSteamId === null || override !== null) return null;
 		const index = controllerIndexOf(lockSteamId);
 		if (index !== null && observedControllerIndex() !== index) mirv.exec('spec_player ' + index);
 		return index;
+	}
+
+	// ---- camera ----
+	function smooth(u) {
+		u = Math.min(1, Math.max(0, u));
+		return u * u * u * (u * (u * 6 - 15) + 10);
+	}
+
+	function angleDelta(a, b) {
+		return ((((b - a) % 360) + 540) % 360) - 180;
+	}
+
+	function mix(a, b, w) {
+		return {
+			x: a.x + (b.x - a.x) * w,
+			y: a.y + (b.y - a.y) * w,
+			z: a.z + (b.z - a.z) * w,
+			pitch: a.pitch + (b.pitch - a.pitch) * w,
+			yaw: a.yaw + angleDelta(a.yaw, b.yaw) * w,
+		};
+	}
+
+	/** Demo time in ticks with the fraction between ticks, for smooth motion at high frame rates. */
+	function floatTick(rate) {
+		const tick = mirv.getDemoTick();
+		if (tick === undefined) return undefined;
+		const time = mirv.getDemoTime ? mirv.getDemoTime() : undefined;
+		if (time === undefined || time === null) return tick;
+		const f = time * rate;
+		if (tickOffset === null || Math.abs(f + tickOffset - tick) > 1) tickOffset = tick - f;
+		return f + tickOffset;
+	}
+
+	function pawnOf(controllerIndex) {
+		const c = mirv.getEntityFromIndex(controllerIndex);
+		if (c === null) return null;
+		return mirv.getEntityFromIndex(mirv.getHandleEntryIndex(c.getPlayerPawnHandle()));
+	}
+
+	/** Where the player's eyes are right now, as the game draws them. */
+	function liveEye() {
+		if (!program) return null;
+		const index = controllerIndexOf(program.steamId);
+		const pawn = index === null ? null : pawnOf(index);
+		if (pawn === null) return null;
+		const o = pawn.getRenderEyeOrigin();
+		const a = pawn.getRenderEyeAngles();
+		return { x: o[0], y: o[1], z: o[2], pitch: a[0], yaw: a[1] };
+	}
+
+	function localObserverMode() {
+		const local = mirv.getEntityFromSplitScreenPlayer(0);
+		if (local === null) return null;
+		const pawn = mirv.getEntityFromIndex(mirv.getHandleEntryIndex(local.getPlayerPawnHandle()));
+		return pawn === null ? null : pawn.getObserverMode();
+	}
+
+	function poseAt(keys, t) {
+		if (t <= keys[0][0]) return keyPose(keys[0]);
+		if (t >= keys[keys.length - 1][0]) return keyPose(keys[keys.length - 1]);
+		let lo = 0;
+		let hi = keys.length - 1;
+		while (hi - lo > 1) {
+			const mid = (lo + hi) >> 1;
+			if (keys[mid][0] <= t) lo = mid;
+			else hi = mid;
+		}
+		const a = keys[lo];
+		const b = keys[hi];
+		return mix(keyPose(a), keyPose(b), (t - a[0]) / (b[0] - a[0]));
+	}
+
+	function keyPose(k) {
+		return { x: k[1], y: k[2], z: k[3], pitch: k[4], yaw: k[5] };
+	}
+
+	function view(p) {
+		return { x: p.x, y: p.y, z: p.z, rX: p.pitch, rY: p.yaw, rZ: 0 };
+	}
+
+	function cameraFrame() {
+		if (!program) return undefined;
+		const t = floatTick(program.tickRate);
+		if (t === undefined) return undefined;
+		const shot = program.shots.find((s) => s.start <= t && t <= s.end);
+		const eye = liveEye();
+
+		if (shot) {
+			if (!override || override.shot !== shot) {
+				// third person: free camera, so the player model shows and the first-person gun doesn't
+				mirv.exec(program.freeMode);
+				override = { shot: shot };
+			}
+			let pose = poseAt(shot.keys, t);
+			if (eye && shot.blendIn > 0 && t < shot.start + shot.blendIn) pose = mix(eye, pose, smooth((t - shot.start) / shot.blendIn));
+			if (eye && shot.blendOut > 0 && t > shot.end - shot.blendOut) pose = mix(pose, eye, smooth((t - (shot.end - shot.blendOut)) / shot.blendOut));
+			return view(pose);
+		}
+
+		if (override) {
+			// back to first person: keep showing the live eye view until the game has switched
+			if (override.handover === undefined) {
+				const index = controllerIndexOf(program.steamId);
+				if (index !== null) mirv.exec('spec_player ' + index);
+				mirv.exec(program.eyeMode);
+				override = { handover: 0 };
+			}
+			override.handover++;
+			const index = controllerIndexOf(program.steamId);
+			const done = localObserverMode() === program.eyeModeValue && observedControllerIndex() === index;
+			if (done || override.handover > 30 || !eye) {
+				override = null;
+				return undefined;
+			}
+			return view(eye);
+		}
+		return undefined;
 	}
 
 	function status() {
@@ -138,6 +262,23 @@
 					break;
 				case 'at':
 					triggers.push({ id: msg.id, tick: msg.tick, cmds: msg.cmds || [] });
+					break;
+				case 'camera':
+					if (msg.program && msg.program.shots && msg.program.shots.length) {
+						program = {
+							steamId: String(msg.program.steamId),
+							tickRate: msg.program.tickRate || 64,
+							freeMode: msg.program.freeMode || 'spec_mode 4',
+							eyeMode: msg.program.eyeMode || 'spec_mode 2',
+							eyeModeValue: msg.program.eyeModeValue === undefined ? 2 : msg.program.eyeModeValue,
+							shots: msg.program.shots,
+						};
+					} else {
+						program = null;
+					}
+					override = null;
+					tickOffset = null;
+					send({ id: msg.id, ok: true });
 					break;
 				case 'lock':
 					lockSteamId = msg.steamId || null;
@@ -179,12 +320,15 @@
 		mirv.run_jobs_async();
 	});
 
+	const hasCamera = Boolean(mirv.events.cViewRenderSetupView);
+	if (hasCamera) mirv.events.cViewRenderSetupView.on(ID, () => cameraFrame());
 	mirv.events.recordStart.on(ID, (e) => send({ event: 'recordStart', takeFolder: e.takeFolder }));
 	mirv.events.recordEnd.on(ID, () => send({ event: 'recordEnd' }));
 
 	g[ID] = {
 		stop: () => {
 			mirv.events.clientFrameStageNotify.off(ID);
+			if (hasCamera) mirv.events.cViewRenderSetupView.off(ID);
 			mirv.events.recordStart.off(ID);
 			mirv.events.recordEnd.off(ID);
 			drop();

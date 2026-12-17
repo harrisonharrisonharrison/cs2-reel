@@ -11,14 +11,32 @@ import { TICK_RATE } from '../parse.js';
  * Where a clip slows down, in seconds from the start of its recording: a window around each
  * kill tagged with one of effects.slowMotionTags. Overlapping windows merge.
  */
-export function slowRanges(clip, { startedAtTick, duration, tickRate = TICK_RATE, effects, highlights = {} }) {
-  if (!effects?.slowMotion || !clip) return [];
+export function slowRanges(clip, { startedAtTick, duration, tickRate = TICK_RATE, effects, highlights = {}, camera = null }) {
+  if (!clip) return [];
+  const start = startedAtTick ?? clip.startTick;
+  const ranges = [];
+  // the bullet cam always plays slowed down, whatever effects.slowMotion says
+  for (const r of camera?.slow ?? []) {
+    const from = Math.max(0, (r.startTick - start) / tickRate);
+    const to = Math.min(duration ?? Infinity, (r.endTick - start) / tickRate);
+    if (to > from) ranges.push({ start: from, end: to });
+  }
+  if (effects?.slowMotion) ranges.push(...killRanges(clip, { start, duration, tickRate, effects, highlights }));
+  ranges.sort((a, b) => a.start - b.start);
+  const merged = [];
+  for (const range of ranges) {
+    const last = merged.at(-1);
+    if (last && range.start <= last.end) last.end = Math.max(last.end, range.end);
+    else merged.push({ ...range });
+  }
+  return merged;
+}
+
+function killRanges(clip, { start, duration, tickRate, effects, highlights }) {
   const { weights = {}, ...rules } = highlights;
   const w = { ...DEFAULT_WEIGHTS, ...weights };
   const r = { ...DEFAULT_RULES, ...rules };
   const wanted = new Set(effects.slowMotionTags);
-  const start = startedAtTick ?? clip.startTick;
-
   const ranges = [];
   for (const k of clip.kills ?? []) {
     const tags = killPoints(k, k.context ?? {}, w, r).map(([, , tag]) => tag);
@@ -28,14 +46,7 @@ export function slowRanges(clip, { startedAtTick, duration, tickRate = TICK_RATE
     const to = Math.min(duration ?? Infinity, at + effects.slowMotionAfter);
     if (to > from) ranges.push({ start: from, end: to });
   }
-  ranges.sort((a, b) => a.start - b.start);
-  const merged = [];
-  for (const range of ranges) {
-    const last = merged.at(-1);
-    if (last && range.start <= last.end) last.end = Math.max(last.end, range.end);
-    else merged.push({ ...range });
-  }
-  return merged;
+  return ranges;
 }
 
 /** The clip cut into normal and slow pieces, covering 0..duration. */

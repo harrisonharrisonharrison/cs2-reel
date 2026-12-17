@@ -18,7 +18,9 @@ class EventSource {
     this.listeners.delete(name);
   }
   fire(e) {
-    for (const cb of [...this.listeners.values()]) cb(e);
+    let result;
+    for (const cb of [...this.listeners.values()]) result = cb(e) ?? result;
+    return result;
   }
 }
 
@@ -36,7 +38,14 @@ export class FakeCs2 {
     this.recordName = null;
     this.takeNumber = 0;
     this.recording = null;
-    this.events = { clientFrameStageNotify: new EventSource(), recordStart: new EventSource(), recordEnd: new EventSource() };
+    this.specMode = 2;
+    this.views = []; // {tick, view, mode}: what cViewRenderSetupView returned each frame (null = the game's own)
+    this.events = {
+      clientFrameStageNotify: new EventSource(),
+      cViewRenderSetupView: new EventSource(),
+      recordStart: new EventSource(),
+      recordEnd: new EventSource(),
+    };
     this.sockets = [];
   }
 
@@ -70,6 +79,10 @@ export class FakeCs2 {
       case 'spec_player':
         this.observed = Number(rest[0]);
         break;
+      case 'spec_mode':
+        // like the game, the new mode shows a couple of frames later
+        this.pendingMode = { mode: Number(rest[0]), frames: 2 };
+        break;
       case 'mirv_streams':
         if (rest[0] === 'record' && rest[1] === 'name') this.recordName = rest[2].replaceAll('"', '');
         if (rest[0] === 'record' && rest[1] === 'start') this.startRecording();
@@ -98,11 +111,25 @@ export class FakeCs2 {
   entity(index) {
     const player = this.players.find((p) => p.index === index);
     if (player) {
-      return { isPlayerController: () => true, getSteamId: () => BigInt(player.steamId), getPlayerControllerHandle: () => index };
+      return {
+        isPlayerController: () => true,
+        getSteamId: () => BigInt(player.steamId),
+        getPlayerControllerHandle: () => index,
+        getPlayerPawnHandle: () => 2000 + index,
+      };
+    }
+    const pawnOf = this.players.find((p) => p.index === index - 2000);
+    if (pawnOf) {
+      // the players walk along x, one unit a tick, looking along +y
+      return {
+        getPlayerControllerHandle: () => pawnOf.index,
+        getRenderEyeOrigin: () => [this.tick, pawnOf.index * 100, 64],
+        getRenderEyeAngles: () => [0, 90, 0],
+      };
     }
     if (index === 1000) {
       // the local spectator's pawn
-      return { getObserverTargetHandle: () => this.observed ?? 0 };
+      return { getObserverTargetHandle: () => (this.observed === null ? 0 : 2000 + this.observed), getObserverMode: () => this.specMode };
     }
     return null;
   }
@@ -117,6 +144,7 @@ export class FakeCs2 {
       run_jobs: () => {},
       run_jobs_async: () => {},
       getDemoTick: () => (game.demo && !game.loadingFrames ? game.tick : undefined),
+      getDemoTime: () => (game.demo && !game.loadingFrames ? game.tick / 64 : undefined),
       isPlayingDemo: () => Boolean(game.demo),
       isDemoPaused: () => game.paused,
       getDemoFilePath: () => game.demo,
@@ -178,7 +206,15 @@ export class FakeCs2 {
   frame() {
     if (this.loadingFrames) this.loadingFrames--;
     else if (this.demo && !this.paused) this.tick = Math.min(this.maxTick, this.tick + this.ticksPerFrame);
+    if (this.pendingMode && --this.pendingMode.frames <= 0) {
+      this.specMode = this.pendingMode.mode;
+      this.pendingMode = null;
+    }
     this.events.clientFrameStageNotify.fire({ curStage: 0, isBefore: true });
+    if (this.demo && !this.loadingFrames) {
+      const view = this.events.cViewRenderSetupView.fire({ curTime: this.tick / 64 });
+      this.views.push({ tick: this.tick, view: view ?? null, mode: this.specMode });
+    }
   }
 
   stop() {

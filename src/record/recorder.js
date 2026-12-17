@@ -5,6 +5,7 @@ import path from 'node:path';
 import { HlaeLink } from './hlaeLink.js';
 import { cs2Paths, launchGame, playdemoCommand, stageDemo, writeAgent } from './launcher.js';
 import { removeWithRetry, sweepStagedDemos } from '../cleanup.js';
+import { planCameras } from './camera.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const fwd = (p) => p.replaceAll('\\', '/');
@@ -73,8 +74,9 @@ export function setupCommands(record, takesDir) {
  * @param opts.outDir where clip_NN.mp4 / clip_NN.wav and recording.json go
  * @param opts.link an HlaeLink (tests pass one in; otherwise one is created)
  * @param opts.launch starts the game (tests replace it)
+ * @param opts.cameras Map of clip index → camera plan (tests pass one; otherwise planned from the demo)
  */
-export async function recordMatch(plan, { cfg, outDir, link, launch, stage = stageDemo, log = console.log }) {
+export async function recordMatch(plan, { cfg, outDir, link, launch, stage = stageDemo, log = console.log, cameras }) {
   const record = cfg.record;
   const tickRate = plan.tickRate ?? 64;
   const ownLink = !link;
@@ -88,6 +90,16 @@ export async function recordMatch(plan, { cfg, outDir, link, launch, stage = sta
   if (cfg.cleanup?.deleteStagedDemo) await sweepStagedDemos(record.cs2Path, { keep: `${demoName}.dem`, log });
   const demoArg = stage(record.cs2Path, path.resolve(plan.demo), demoName);
   const stagedFile = path.join(cs2Paths(record.cs2Path).csgoDir, `${demoArg}.dem`);
+  const camera = cfg.camera;
+  if (!cameras && camera?.enabled) {
+    try {
+      cameras = planCameras(plan, { camera, highlights: cfg.highlights });
+      if (cameras.size) log(`camera moves planned for ${cameras.size} clip(s)`);
+    } catch (err) {
+      log(`camera moves skipped: ${err.message}`);
+    }
+  }
+  cameras ??= new Map();
 
   try {
     // 1. Get a game with the agent connected and this demo loaded.
@@ -120,11 +132,14 @@ export async function recordMatch(plan, { cfg, outDir, link, launch, stage = sta
     const results = [];
     for (const [n, clip] of plan.clips.entries()) {
       // position in this recording, then the clip's own number from clips.json (its file name)
-      const label = `clip ${n + 1}/${plan.clips.length} (#${clip.index}, round ${clip.round}, ticks ${clip.startTick}-${clip.endTick})`;
-      const target = Math.max(1, clip.startTick - preroll);
+      const cam = cameras.get(clip.index);
+      const recStart = cam?.recordStartTick ?? clip.startTick;
+      const recEnd = cam?.recordEndTick ?? clip.endTick;
+      const label = `clip ${n + 1}/${plan.clips.length} (#${clip.index}, round ${clip.round}, ticks ${recStart}-${recEnd})`;
+      const target = Math.max(1, recStart - preroll);
       s = await link.status();
       // Seek unless the clip is a short play-through ahead of where the demo is.
-      if (s.tick > target || clip.startTick - s.tick > record.maxPlayThroughSeconds * tickRate) {
+      if (s.tick > target || recStart - s.tick > record.maxPlayThroughSeconds * tickRate) {
         log(`${label}: seeking to tick ${target}`);
         await link.exec(`demo_gototick ${target}`);
         await waitUntil(link, (st) => st.tick !== null && Math.abs(st.tick - target) <= tickRate * 2, {
@@ -133,18 +148,30 @@ export async function recordMatch(plan, { cfg, outDir, link, launch, stage = sta
         });
       }
       await link.lock(plan.player.steamId);
+      if (cam) {
+        await link.request('camera', {
+          program: {
+            steamId: plan.player.steamId,
+            tickRate,
+            freeMode: camera?.freeModeCommand,
+            eyeMode: camera?.eyeModeCommand,
+            shots: cam.shots.map(({ start, end, blendIn, blendOut, keys }) => ({ start, end, blendIn, blendOut, keys })),
+          },
+        });
+      }
 
       const started = link.waitForEvent('recordStart', 600_000, `${label}: recording never started.`);
       const ended = link.waitForEvent('recordEnd', 600_000 + clip.durationSeconds * 30_000, `${label}: recording never ended.`);
-      const startAt = link.at(clip.startTick, ['mirv_streams record start'], 600_000);
-      const endAt = link.at(clip.endTick, ['mirv_streams record end', 'demo_pause'], 600_000 + clip.durationSeconds * 30_000);
+      const startAt = link.at(recStart, ['mirv_streams record start'], 600_000);
+      const endAt = link.at(recEnd, ['mirv_streams record end', 'demo_pause'], 600_000 + clip.durationSeconds * 30_000);
       await link.exec('demo_resume');
-      log(`${label}: recording`);
+      log(`${label}: recording${cam ? ` (${cam.moves.join(', ')})` : ''}`);
 
       const startedAtTick = (await startAt).tick;
       const { takeFolder } = await started;
       const endedAtTick = (await endAt).tick;
       await ended;
+      if (cam) await link.request('camera', { program: null });
 
       const video = await waitForFile(takeFolder, VIDEO_RE);
       const audio = findFile(takeFolder, /^audio\.wav$/i);
@@ -156,7 +183,9 @@ export async function recordMatch(plan, { cfg, outDir, link, launch, stage = sta
         audioOut = path.join(outDir, `${base}.wav`);
         fs.copyFileSync(audio, audioOut);
       }
-      results.push({ index: clip.index, video: path.basename(videoOut), audio: audioOut && path.basename(audioOut), startedAtTick, endedAtTick, takeFolder });
+      const entry = { index: clip.index, video: path.basename(videoOut), audio: audioOut && path.basename(audioOut), startedAtTick, endedAtTick, takeFolder };
+      if (cam) entry.camera = { moves: cam.moves, slow: cam.slow };
+      results.push(entry);
     }
 
     const manifest = { matchId: plan.matchId ?? null, recordedAt: new Date().toISOString(), fps: record.fps, clips: results };
@@ -164,6 +193,7 @@ export async function recordMatch(plan, { cfg, outDir, link, launch, stage = sta
     log(`recorded ${results.length} clips → ${outDir}`);
     return manifest;
   } finally {
+    if (cameras.size && link.connected) await link.request('camera', { program: null }).catch(() => {});
     await link.lock(null).catch(() => {});
     if (!record.keepTakes) await removeWithRetry(takesDir, { attempts: 5 });
     if (cfg.cleanup?.deleteStagedDemo) {

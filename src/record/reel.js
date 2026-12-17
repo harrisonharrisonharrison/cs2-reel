@@ -182,7 +182,7 @@ export function reelSegments(plan, recording, recordingDir, { onlyHighlights = f
       audio: rec.audio ? path.resolve(recordingDir, rec.audio) : null,
       label: clip ? clipLabel(clip) : null,
       captureFps: recording.fps,
-      slow: slowRanges(clip, { startedAtTick: rec.startedAtTick, tickRate: plan.tickRate, effects, highlights }),
+      slow: slowRanges(clip, { startedAtTick: rec.startedAtTick, tickRate: plan.tickRate, effects, highlights, camera: rec.camera }),
     }));
 }
 

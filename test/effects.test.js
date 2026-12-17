@@ -80,3 +80,13 @@ test('motion blur blends the extra frames; slow motion stays sharp and stretches
     fs.rmSync(sharp.tmp, { recursive: true, force: true });
   }
 });
+
+test('the bullet cam is slowed down even with slow motion off, merged with kill windows', () => {
+  const clip = { startTick: 1000, kills: [] };
+  const camera = { slow: [{ startTick: 1064, endTick: 1096 }] };
+  const off = { slowMotion: false, slowMotionTags: [] };
+  assert.deepEqual(slowRanges(clip, { startedAtTick: 1000, effects: off, camera }), [{ start: 1, end: 1.5 }]);
+  assert.deepEqual(slowRanges(clip, { startedAtTick: 1000, effects: off }), []);
+  // recording started early for a lead-in: times count from the recording's first tick
+  assert.deepEqual(slowRanges(clip, { startedAtTick: 936, effects: off, camera }), [{ start: 2, end: 2.5 }]);
+});

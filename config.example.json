@@ -30,6 +30,61 @@
     "slowMotionBefore": 0.4,
     "slowMotionAfter": 0.3
   },
+  "camera": {
+    "enabled": true,
+    "onlyHighlights": true,
+    "leadInMoves": [
+      "flyIn",
+      "chase",
+      "orbit",
+      "reverseChase"
+    ],
+    "leadInSeconds": 1.75,
+    "blendSeconds": 0.45,
+    "maxDistanceFromPath": 160,
+    "maxHeightAboveEyes": 80,
+    "flyIn": {
+      "distance": 220,
+      "height": 110
+    },
+    "chase": {
+      "lagSeconds": 0.5,
+      "height": 36,
+      "minPathUnits": 90
+    },
+    "orbit": {
+      "radius": 90,
+      "height": 18,
+      "degrees": 180
+    },
+    "reverseChase": {
+      "aheadSeconds": 0.6,
+      "height": 16,
+      "minPathUnits": 70
+    },
+    "bulletCam": {
+      "enabled": true,
+      "tags": [
+        "ONE TAP",
+        "LONG SHOT",
+        "NOSCOPE"
+      ],
+      "beforeSeconds": 0.15,
+      "afterSeconds": 0.5,
+      "standOff": 55,
+      "minDistance": 150
+    },
+    "pullOut": {
+      "enabled": true,
+      "minScore": 15,
+      "startAfterSeconds": 0.3,
+      "seconds": 1.1,
+      "rise": 85,
+      "back": 45
+    },
+    "freeModeCommand": "spec_mode 4",
+    "eyeModeCommand": "spec_mode 2"
+  },
   "autoRender": false,
   "record": {
     "hlaePath": "C:\\Program Files (x86)\\HLAE\\HLAE.exe",

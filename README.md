@@ -222,6 +222,57 @@ smooth slow motion, `record.fps` must be at least `reel.fps / slowMotionSpeed` (
 Clips recorded at 60 fps get no blur, and their slow motion repeats frames (the reel step warns).
 Re-record them to get both.
 
+## Camera moves
+
+Highlight clips (see Highlights) get camera moves while they are recorded. The camera is moved by
+the in-game agent (HLAE's `mirv_script`), keyframe by keyframe, from a plan made from the demo:
+where you walked, where you looked and where the people you killed stood. Each round with a
+highlight gets one lead-in, taken in turn from this list, skipping ones that don't fit:
+
+| Move | What it does | Skipped when |
+|---|---|---|
+| `flyIn` | Starts wide, behind and above you, 1.75 s before the clip, and glides in. It ends exactly at your eye position and view angle on the clip's first tick, then switches to first person, so the cut can't be seen. | the round started less than 0.5 s earlier |
+| `chase` | Follows a little behind and above you along the path you actually walked, then drops into your eyes. | you walked less than 90 units |
+| `orbit` | A slow half circle around you at a short radius (90 units, because of walls), ending behind you. | |
+| `reverseChase` | Ahead of you, looking back at you as you come, then into first person right before the clip. | you walked less than 70 units |
+
+And during or after the clip:
+
+- **Bullet cam:** on the longest `ONE TAP`, `LONG SHOT` or `NOSCOPE` kill of a clip (more than
+  150 units away), the camera leaves your eyes just before the shot, flies down the line of the
+  bullet, stops short of the victim and watches the body fall, in slow motion
+  (`effects.slowMotionSpeed`, even with `effects.slowMotion` off). Never for wallbangs: the camera
+  would fly through the wall.
+- **Pull-out:** after the last kill of a big highlight (score 15 or more), the camera leaves your
+  eyes and rises for a second before the next clip.
+
+The recording starts at the lead-in, so clips with camera moves are a little longer. The moves only
+know where players walked, not the map's walls, so the camera is kept within 160 units of your
+path and at most 80 units above your eyes. In tight spots a move can still clip into a wall; turn
+that move off, or shorten it (`flyIn.distance`, `orbit.radius`).
+
+During a move the spectator camera is switched to free camera (`spec_mode 4`), so your player
+model shows and the first-person gun doesn't, and back to first person (`spec_mode 2`) after it.
+The agent holds the camera on your exact eye view until the game is back in first person.
+
+Settings, under `camera` (every setting is in `src/record/camera.js`):
+
+```json
+"camera": {
+  "enabled": true,
+  "onlyHighlights": true,
+  "leadInMoves": ["flyIn", "chase", "orbit", "reverseChase"],
+  "leadInSeconds": 1.75,
+  "bulletCam": { "enabled": true, "tags": ["ONE TAP", "LONG SHOT", "NOSCOPE"] },
+  "pullOut": { "enabled": true, "minScore": 15 }
+}
+```
+
+`"leadInMoves": ["flyIn"]` uses the fly-in every time; `"enabled": false` records every clip in
+first person as before. If the spectator modes are numbered differently in your CS2 build (the
+player's gun stays on screen during a move, or the view doesn't go back to first person), change
+`freeModeCommand` and `eyeModeCommand`.
+
 ## Disk space and cleanup
 
 A demo is 100–300 MB, and cs2-reel briefly holds two copies of each one. Here is what each file is
@@ -260,6 +311,8 @@ to keep demos instead.
 - Recording only runs on Windows. The fetch, parse and reel steps run anywhere with Node and ffmpeg.
 - The recorder has been tested against a simulated game (see `test/helpers/fakeCs2.js`), not yet
   against a real CS2 + HLAE install. CS2 updates sometimes break HLAE until a new HLAE release arrives.
+  The same goes for the camera moves: the plans are checked on a real demo, and the agent's camera
+  control on the simulated game, so the first real recording is where to check them.
 
 ## Tests
 

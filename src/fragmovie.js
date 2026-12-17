@@ -47,6 +47,7 @@ export function collectHighlights(cfg, { sinceMs, matchIds, minScore, now = Date
         audio: audio && fs.existsSync(audio) ? audio : null,
         captureFps: recording.fps,
         startedAtTick: rec.startedAtTick,
+        camera: rec.camera ?? null,
         tickRate: plan.tickRate,
       });
     }
@@ -116,7 +117,7 @@ export async function buildFragMovie(cfg, { out, top, order, sinceMs, matchIds, 
       audio: it.audio,
       label: fragMovieLabel(it),
       captureFps: it.captureFps,
-      slow: slowRanges(it.clip, { startedAtTick: it.startedAtTick, tickRate: it.tickRate, effects: cfg.effects, highlights: cfg.highlights }),
+      slow: slowRanges(it.clip, { startedAtTick: it.startedAtTick, tickRate: it.tickRate, effects: cfg.effects, highlights: cfg.highlights, camera: it.camera }),
     })),
     effects: cfg.effects,
     workDir: path.join(cfg.dataDir, 'fragmovies', 'work'),

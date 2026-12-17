@@ -1,0 +1,420 @@
+// Camera moves for highlight clips, planned from the demo's record of where you were and where
+// you looked on every tick. The in-game agent (hlae/cs2reel-agent.js) plays them back: it sets
+// the camera on every rendered frame, and blends the end of a move into your live eye position
+// and view, so the switch to first person is seamless.
+//
+// Lead-ins (one per clip, before its first kill, taken in turn from camera.leadInMoves):
+//   flyIn         starts wide behind and above you, glides into your eyes
+//   chase         follows behind and above you along the path you walked, drops into your eyes
+//   orbit         half circle around you at a short radius, ends in your eyes
+//   reverseChase  ahead of you on the path you're about to walk, looking back; whips into your eyes
+// During the clip:
+//   bulletCam     on a chosen kill: leaves your eyes along the bullet's line, in slow motion,
+//                 and watches the body fall, then cuts back to first person
+//   pullOut       after the last kill of a big highlight: leaves your eyes and rises
+//
+// There is no map geometry to test against, so the camera stays close to places known to be
+// open: the path you walked (and will walk), and for the bullet cam the bullet's own line.
+// Points further than maxDistanceFromPath from that path are pulled back to it.
+import { createRequire } from 'node:module';
+import { DEFAULT_RULES, DEFAULT_WEIGHTS, killPoints } from '../highlights.js';
+import { TICK_RATE } from '../parse.js';
+
+const require = createRequire(import.meta.url);
+const demoparser = require('@laihoe/demoparser2');
+
+export const DEFAULT_CAMERA = {
+  enabled: true,
+  onlyHighlights: true, // camera moves on highlight clips only; other clips stay first person
+  leadInMoves: ['flyIn', 'chase', 'orbit', 'reverseChase'], // taken in turn, skipping ones that don't fit
+  leadInSeconds: 1.75,
+  blendSeconds: 0.45, // the last part of a lead-in glides into your live eye position and view
+  maxDistanceFromPath: 160, // units; how far the camera may stray from where you walked
+  maxHeightAboveEyes: 80, // units; how high above your eyes (ceilings)
+  flyIn: { distance: 220, height: 110 },
+  chase: { lagSeconds: 0.5, height: 36, minPathUnits: 90 },
+  orbit: { radius: 90, height: 18, degrees: 180 },
+  reverseChase: { aheadSeconds: 0.6, height: 16, minPathUnits: 70 },
+  bulletCam: {
+    enabled: true,
+    tags: ['ONE TAP', 'LONG SHOT', 'NOSCOPE'], // kills that get it (at most one per clip)
+    beforeSeconds: 0.15, // game time; it plays in slow motion (effects.slowMotionSpeed)
+    afterSeconds: 0.5,
+    standOff: 55, // stops this far short of the victim
+    minDistance: 150,
+  },
+  pullOut: { enabled: true, minScore: 15, startAfterSeconds: 0.3, seconds: 1.1, rise: 85, back: 45 },
+  // spectator modes during a move (free camera: your player model shows) and after it (first person)
+  freeModeCommand: 'spec_mode 4',
+  eyeModeCommand: 'spec_mode 2',
+};
+
+const EYE_HEIGHT = 64; // standing; crouched is about 46
+const CHEST = 46;
+const KEY_STEP = 2; // a keyframe every 2 ticks; the agent interpolates between them
+
+// ---------- small vector and angle helpers (Source: yaw around z, pitch positive = down) ----------
+const add = (a, b) => ({ x: a.x + b.x, y: a.y + b.y, z: a.z + b.z });
+const sub = (a, b) => ({ x: a.x - b.x, y: a.y - b.y, z: a.z - b.z });
+const mul = (a, s) => ({ x: a.x * s, y: a.y * s, z: a.z * s });
+const len = (a) => Math.hypot(a.x, a.y, a.z);
+const len2d = (a) => Math.hypot(a.x, a.y);
+const lerp = (a, b, w) => add(a, mul(sub(b, a), w));
+const up = (h) => ({ x: 0, y: 0, z: h });
+const clamp01 = (u) => Math.min(1, Math.max(0, u));
+export const smooth = (u) => {
+  u = clamp01(u);
+  return u * u * u * (u * (u * 6 - 15) + 10); // smootherstep: no jolt at either end
+};
+const rad = (d) => (d * Math.PI) / 180;
+const deg = (r) => (r * 180) / Math.PI;
+
+export function flatForward(yaw) {
+  return { x: Math.cos(rad(yaw)), y: Math.sin(rad(yaw)), z: 0 };
+}
+
+export function lookAt(from, to) {
+  const d = sub(to, from);
+  return { yaw: deg(Math.atan2(d.y, d.x)), pitch: -deg(Math.atan2(d.z, len2d(d))) };
+}
+
+export function angleDelta(a, b) {
+  return ((((b - a) % 360) + 540) % 360) - 180;
+}
+
+export function lerpView(a, b, w) {
+  return { yaw: a.yaw + angleDelta(a.yaw, b.yaw) * w, pitch: a.pitch + (b.pitch - a.pitch) * w };
+}
+
+// ---------- tracks: a player's position and view, any tick ----------
+export class Track {
+  /** @param rows parseTicks rows for one player, any order */
+  constructor(rows) {
+    this.byTick = new Map(rows.map((r) => [r.tick, r]));
+    this.ticks = [...this.byTick.keys()].sort((a, b) => a - b);
+  }
+
+  row(tick) {
+    const t = Math.round(tick);
+    if (this.byTick.has(t)) return this.byTick.get(t);
+    // nearest known tick
+    const ts = this.ticks;
+    if (!ts.length) return null;
+    let lo = 0;
+    let hi = ts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (ts[mid] < t) lo = mid + 1;
+      else hi = mid;
+    }
+    const a = ts[Math.max(0, lo - 1)];
+    const b = ts[lo];
+    return this.byTick.get(Math.abs(a - t) <= Math.abs(b - t) ? a : b);
+  }
+
+  origin(tick) {
+    const r = this.row(tick);
+    return r && { x: r.X, y: r.Y, z: r.Z };
+  }
+
+  eye(tick) {
+    const r = this.row(tick);
+    return r && { x: r.X, y: r.Y, z: r.Z + EYE_HEIGHT - 18 * (r.duck_amount ?? 0) };
+  }
+
+  chest(tick) {
+    const r = this.row(tick);
+    return r && { x: r.X, y: r.Y, z: r.Z + CHEST - 14 * (r.duck_amount ?? 0) };
+  }
+
+  view(tick) {
+    const r = this.row(tick);
+    return r && { yaw: r.yaw, pitch: r.pitch };
+  }
+
+  /** Distance walked (horizontally) between two ticks. */
+  walked(from, to) {
+    let total = 0;
+    let prev = null;
+    for (let t = from; t <= to; t += 4) {
+      const p = this.origin(t);
+      if (prev && p) total += len2d(sub(p, prev));
+      prev = p;
+    }
+    return total;
+  }
+}
+
+/** Keeps a camera point near the walked path (no map geometry to test against). */
+export function keepNearPath(point, pathEyes, cam) {
+  if (!pathEyes.length) return point;
+  let best = pathEyes[0];
+  let bestD = Infinity;
+  for (const e of pathEyes) {
+    const d = len2d(sub(point, e));
+    if (d < bestD) {
+      bestD = d;
+      best = e;
+    }
+  }
+  let p = { ...point };
+  if (bestD > cam.maxDistanceFromPath) {
+    const off = sub(p, best);
+    const s = cam.maxDistanceFromPath / bestD;
+    p = { x: best.x + off.x * s, y: best.y + off.y * s, z: p.z };
+  }
+  p.z = Math.min(p.z, best.z + cam.maxHeightAboveEyes);
+  p.z = Math.max(p.z, best.z - EYE_HEIGHT + 12); // not under the floor
+  return p;
+}
+
+function pathEyes(track, from, to) {
+  const out = [];
+  for (let t = from; t <= to; t += 4) {
+    const e = track.eye(t);
+    if (e) out.push(e);
+  }
+  return out;
+}
+
+function keysFor(start, end, poseAt) {
+  const keys = [];
+  for (let t = start; t < end; t += KEY_STEP) keys.push(t);
+  keys.push(end);
+  return keys.map((t) => {
+    const p = poseAt(t, end === start ? 1 : (t - start) / (end - start));
+    return [t, +p.x.toFixed(2), +p.y.toFixed(2), +p.z.toFixed(2), +p.pitch.toFixed(3), +p.yaw.toFixed(3)];
+  });
+}
+
+// ---------- the moves ----------
+/** Each returns {keys} or null when it doesn't fit this moment. */
+export const LEAD_INS = {
+  flyIn(track, S, C, cam, near) {
+    const endEye = track.eye(C);
+    const endView = track.view(C);
+    if (!endEye || !endView) return null;
+    const back = mul(flatForward(endView.yaw), -cam.flyIn.distance);
+    const A = near(add(add(endEye, back), up(cam.flyIn.height)));
+    return {
+      keys: keysFor(S, C, (t, u) => {
+        const e = smooth(u);
+        const eye = track.eye(t);
+        const pos = lerp(A, eye, e);
+        const toPlayer = len(sub(track.chest(t), pos)) > 8 ? lookAt(pos, track.chest(t)) : track.view(t);
+        return { ...pos, ...lerpView(toPlayer, track.view(t), smooth((u - 0.45) / 0.55)) };
+      }),
+    };
+  },
+
+  chase(track, S, C, cam, near, tickRate) {
+    const lag = Math.round(cam.chase.lagSeconds * tickRate);
+    if (track.walked(S - lag, C) < cam.chase.minPathUnits) return null;
+    return {
+      keys: keysFor(S, C, (t, u) => {
+        const pos = near(add(track.eye(t - lag), up(cam.chase.height)));
+        const look = lookAt(pos, track.chest(t));
+        return { ...pos, ...lerpView(look, track.view(t), smooth((u - 0.6) / 0.4)) };
+      }),
+    };
+  },
+
+  orbit(track, S, C, cam, near) {
+    const endView = track.view(C);
+    if (!endView) return null;
+    const endAngle = endView.yaw + 180; // finishes behind you, facing where you look
+    return {
+      keys: keysFor(S, C, (t, u) => {
+        const a = rad(endAngle - cam.orbit.degrees * (1 - smooth(u)));
+        const c = track.chest(t);
+        const pos = near({ x: c.x + Math.cos(a) * cam.orbit.radius, y: c.y + Math.sin(a) * cam.orbit.radius, z: c.z + cam.orbit.height });
+        return { ...pos, ...lerpView(lookAt(pos, c), track.view(t), smooth((u - 0.7) / 0.3)) };
+      }),
+    };
+  },
+
+  reverseChase(track, S, C, cam, near, tickRate) {
+    const ahead = Math.round(cam.reverseChase.aheadSeconds * tickRate);
+    if (track.walked(S, C + ahead) < cam.reverseChase.minPathUnits) return null;
+    return {
+      keys: keysFor(S, C, (t) => {
+        const pos = near(add(track.eye(Math.min(t + ahead, C + ahead)), up(cam.reverseChase.height)));
+        return { ...pos, ...lookAt(pos, track.chest(t)) };
+      }),
+    };
+  },
+};
+
+export function bulletCam(track, victim, K, cam, tickRate) {
+  const bc = cam.bulletCam;
+  const from = track.eye(K);
+  const head = victim.eye(K);
+  const body = victim.origin(K);
+  if (!from || !head || !body) return null;
+  const line = sub(head, from);
+  const dist = len(line);
+  if (dist < bc.minDistance) return null;
+  const dir = mul(line, 1 / dist);
+  const stop = add(from, mul(dir, dist - bc.standOff));
+  const side = mul({ x: -dir.y, y: dir.x, z: 0 }, 18); // a slight drift while the body falls
+  const pre = Math.max(2, Math.round(bc.beforeSeconds * tickRate));
+  const post = Math.max(2, Math.round(bc.afterSeconds * tickRate));
+  const flight = keysFor(K - pre, K, (t, u) => ({ ...lerp(from, stop, u), ...lookAt(from, head) }));
+  const fall = keysFor(K, K + post, (t, u) => {
+    const pos = add(stop, mul(side, smooth(u)));
+    const target = lerp(head, add(body, up(22)), smooth(u / 0.4));
+    return { ...pos, ...lookAt(pos, target) };
+  });
+  return { keys: [...flight, ...fall.slice(1)], start: K - pre, end: K + post };
+}
+
+export function pullOut(track, K, cam, tickRate, limitTick) {
+  const po = cam.pullOut;
+  const S = K + Math.round(po.startAfterSeconds * tickRate);
+  const E = Math.min(limitTick, S + Math.round(po.seconds * tickRate));
+  if (E - S < tickRate / 4) return null;
+  const eye0 = track.eye(S);
+  const view0 = track.view(S);
+  if (!eye0 || !view0) return null;
+  const nearby = pathEyes(track, S - 2 * tickRate, E);
+  const near = (p) => keepNearPath(p, nearby, cam);
+  const target = near(add(add(eye0, up(po.rise)), mul(flatForward(view0.yaw), -po.back)));
+  return {
+    start: S,
+    end: E,
+    keys: keysFor(S, E, (t, u) => {
+      const pos = lerp(eye0, target, smooth(u));
+      return { ...pos, ...lerpView(view0, lookAt(pos, track.chest(t)), smooth(u * 1.4)) };
+    }),
+  };
+}
+
+// ---------- planning a clip ----------
+function bulletCamKill(clip, cam, highlights) {
+  if (!cam.bulletCam.enabled) return null;
+  const { weights = {}, ...rules } = highlights ?? {};
+  const w = { ...DEFAULT_WEIGHTS, ...weights };
+  const r = { ...DEFAULT_RULES, ...rules };
+  const wanted = new Set(cam.bulletCam.tags);
+  const candidates = clip.kills.filter((k) => {
+    if (k.wallbang) return false; // the bullet went through a wall: so would the camera
+    const tags = killPoints(k, k.context ?? {}, w, r).map(([, , tag]) => tag);
+    return tags.some((t) => wanted.has(t));
+  });
+  // the longest shot looks best
+  return candidates.sort((a, b) => (b.distance ?? 0) - (a.distance ?? 0))[0] ?? null;
+}
+
+/**
+ * The camera plan for one clip: when recording starts and ends, the shots for the agent, and the
+ * slow-motion stretches the bullet cam needs.
+ */
+export function planClipCamera(clip, { track, victims, leadIn, cam, tickRate = TICK_RATE, roundStartTick = 0, nextRoundTick = Infinity, highlights }) {
+  const shots = [];
+  const slow = [];
+  const moves = [];
+  let recordStartTick = clip.startTick;
+  let recordEndTick = clip.endTick;
+  const lead = Math.round(cam.leadInSeconds * tickRate);
+  const blend = Math.round(cam.blendSeconds * tickRate);
+  const C = clip.startTick;
+  const S = Math.max(roundStartTick, C - lead);
+
+  if (leadIn && C - S >= tickRate / 2) {
+    const nearby = pathEyes(track, S - 2 * tickRate, C + tickRate);
+    const near = (p) => keepNearPath(p, nearby, cam);
+    const move = LEAD_INS[leadIn]?.(track, S, C, cam, near, tickRate);
+    if (move) {
+      shots.push({ move: leadIn, start: S, end: C, blendIn: 0, blendOut: Math.min(blend, C - S), keys: move.keys });
+      moves.push(leadIn);
+      recordStartTick = S;
+    }
+  }
+
+  const bk = bulletCamKill(clip, cam, highlights);
+  if (bk && victims.get(bk.victimSteamId)) {
+    const shot = bulletCam(track, victims.get(bk.victimSteamId), bk.tick, cam, tickRate);
+    if (shot && shot.start >= recordStartTick) {
+      // starts in your eyes: a short blend from the live view, then off down the line
+      shots.push({ move: 'bulletCam', start: shot.start, end: shot.end, blendIn: Math.round((shot.end - shot.start) / 8), blendOut: 0, keys: shot.keys });
+      slow.push({ startTick: shot.start, endTick: shot.end });
+      moves.push('bulletCam');
+      recordEndTick = Math.max(recordEndTick, Math.min(shot.end + Math.round(tickRate / 2), nextRoundTick - 1));
+    }
+  }
+
+  if (cam.pullOut.enabled && (clip.score ?? 0) >= cam.pullOut.minScore && clip.kills.length) {
+    const last = clip.kills.at(-1).tick;
+    const shot = pullOut(track, last, cam, tickRate, nextRoundTick - 1);
+    if (shot && !shots.some((s) => s.end > shot.start)) {
+      shots.push({ move: 'pullOut', start: shot.start, end: shot.end, blendIn: Math.round(tickRate / 5), blendOut: 0, keys: shot.keys });
+      moves.push('pullOut');
+      recordEndTick = shot.end; // the pull-out is the clip's last shot
+    }
+  }
+
+  return { recordStartTick, recordEndTick, shots, slow, moves };
+}
+
+/** Reads the tracks a match's camera moves need, in one pass over the demo. */
+export function readTracks(demoPath, ranges, steamIds) {
+  const wanted = new Set();
+  for (const [a, b] of ranges) for (let t = Math.max(1, Math.floor(a)); t <= b; t++) wanted.add(t);
+  if (!wanted.size) return new Map();
+  const rows = demoparser.parseTicks(demoPath, ['X', 'Y', 'Z', 'yaw', 'pitch', 'duck_amount'], [...wanted].sort((x, y) => x - y), [...steamIds]);
+  const by = new Map();
+  for (const r of rows) {
+    if (!by.has(r.steamid)) by.set(r.steamid, []);
+    by.get(r.steamid).push(r);
+  }
+  return new Map([...by].map(([id, rs]) => [id, new Track(rs)]));
+}
+
+/**
+ * Camera plans for the clips of a match: Map of clip index → plan. Lead-in moves are handed out
+ * in turn (camera.leadInMoves), each clip taking the next one that fits.
+ */
+export function planCameras(plan, { camera, highlights, roundEvents }, { tracks } = {}) {
+  const cam = { ...DEFAULT_CAMERA, ...camera };
+  for (const k of ['flyIn', 'chase', 'orbit', 'reverseChase', 'bulletCam', 'pullOut']) cam[k] = { ...DEFAULT_CAMERA[k], ...camera?.[k] };
+  const out = new Map();
+  if (!cam.enabled) return out;
+  const tickRate = plan.tickRate ?? TICK_RATE;
+  const clips = plan.clips.filter((c) => !cam.onlyHighlights || c.highlight);
+  if (!clips.length) return out;
+
+  roundEvents ??= demoparser.parseEvents(plan.demo, ['round_start']);
+  const starts = roundEvents.filter((e) => e.event_name === 'round_start').map((e) => e.tick).sort((a, b) => a - b);
+  const margin = 3 * tickRate;
+  if (!tracks) {
+    const ranges = clips.map((c) => [c.startTick - Math.round(cam.leadInSeconds * tickRate) - margin, c.endTick + margin]);
+    const ids = new Set([plan.player.steamId, ...clips.flatMap((c) => c.kills.map((k) => k.victimSteamId))]);
+    tracks = readTracks(plan.demo, ranges, ids);
+  }
+  const track = tracks.get(plan.player.steamId);
+  if (!track) return out;
+
+  const moves = cam.leadInMoves.filter((m) => LEAD_INS[m]);
+  let turn = 0;
+  let lastRound = null;
+  for (const clip of clips) {
+    const roundStartTick = starts.filter((t) => t <= clip.startTick).at(-1) ?? 0;
+    const nextRoundTick = starts.find((t) => t > clip.startTick) ?? Infinity;
+    // one lead-in per round: the later clips of a multi-kill carry straight on
+    let result = null;
+    if (clip.round !== lastRound) {
+      for (let i = 0; i < moves.length && !result?.moves.length; i++) {
+        const leadIn = moves[(turn + i) % moves.length];
+        const r = planClipCamera(clip, { track, victims: tracks, leadIn, cam, tickRate, roundStartTick, nextRoundTick, highlights });
+        if (r.moves.includes(leadIn)) {
+          result = r;
+          turn = (turn + i + 1) % moves.length;
+        }
+      }
+    }
+    result ??= planClipCamera(clip, { track, victims: tracks, leadIn: null, cam, tickRate, roundStartTick, nextRoundTick, highlights });
+    lastRound = clip.round;
+    if (result.shots.length) out.set(clip.index, result);
+  }
+  return out;
+}

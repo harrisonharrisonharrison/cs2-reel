@@ -135,3 +135,66 @@ test('recording only some clips counts them from 1', { timeout: 60_000 }, async 
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('camera moves: the agent flies the shots and hands over to first person at the eye', { timeout: 60_000 }, async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cs2reel-rec-'));
+  const cs2Path = path.join(tmp, 'cs2');
+  const demo = path.join(tmp, 'match.dem');
+  fs.writeFileSync(demo, 'not really a demo');
+  const cfg = loadConfig(path.join(tmp, 'none.json'));
+  cfg.dataDir = path.join(tmp, 'data');
+  cfg.record = { ...cfg.record, cs2Path, port: 0, launchTimeoutSeconds: 20 };
+  const game = new FakeCs2({ csgoDir: path.join(cs2Path, 'game', 'csgo'), players: [{ index: 7, steamId: ME }] });
+  const link = await new HlaeLink({ port: 0 }).listen();
+  const p = plan(demo);
+  p.clips = [p.clips[0], p.clips[2]];
+  // the fake player's eyes are at (tick, 700, 64), looking along +y (yaw 90)
+  const keys = [];
+  for (let t = 1888; t <= 2000; t += 2) keys.push([t, 1700 + (t - 1888) * 2, 500, 200 - (t - 1888), 30, 0]);
+  const rise = [];
+  for (let t = 2300; t <= 2384; t += 2) rise.push([t, t, 700, 64 + (t - 2300), 20, 90]);
+  const cameras = new Map([[1, {
+    recordStartTick: 1888,
+    recordEndTick: 2384,
+    moves: ['flyIn', 'pullOut'],
+    slow: [],
+    shots: [
+      { move: 'flyIn', start: 1888, end: 2000, blendIn: 0, blendOut: 28, keys },
+      { move: 'pullOut', start: 2300, end: 2384, blendIn: 12, blendOut: 0, keys: rise },
+    ],
+  }]]);
+  try {
+    const manifest = await recordMatch(p, { cfg, outDir: path.join(tmp, 'rec'), link, launch: (o) => game.start(o), log: () => {}, cameras });
+    const [first, second] = manifest.clips;
+    assert.ok(first.startedAtTick >= 1888 && first.startedAtTick < 1892, 'recording starts with the lead-in');
+    assert.deepEqual(first.camera, { moves: ['flyIn', 'pullOut'], slow: [] });
+    assert.equal(second.camera, undefined);
+
+    const during = (a, b) => game.views.filter((v) => v.tick >= a && v.tick <= b);
+    const flyIn = during(1888, 1960);
+    assert.ok(flyIn.length > 5 && flyIn.every((v) => v.view), 'the agent sets the view through the fly-in');
+    assert.ok(flyIn.slice(3).every((v) => v.mode === 4), 'free camera during the fly-in');
+    assert.ok(flyIn[0].view.x > 1650 && flyIn[0].view.z > 150, 'starts wide and high');
+    // arriving: the camera is exactly in the eyes, then the game's own first-person view takes over
+    for (const v of during(2000, 2040)) {
+      if (v.view) {
+        assert.ok(Math.abs(v.view.x - v.tick) < 1e-6 && v.view.y === 700 && v.view.z === 64, `eye pose at ${v.tick}: ${JSON.stringify(v.view)}`);
+        assert.equal(v.view.rY, 90);
+      }
+    }
+    const back = during(2004, 2299);
+    assert.ok(back.length && back.at(-1).view === null && back.at(-1).mode === 2, 'back in first person');
+    const firstNull = back.find((v) => v.view === null);
+    assert.equal(firstNull.mode, 2, 'stops overriding only once the game is in first person');
+    assert.ok(firstNull.tick <= 2040, 'hands over quickly');
+    const pull = during(2304, 2380);
+    assert.ok(pull.length && pull.every((v) => v.view), 'pull-out after the last kill');
+    assert.ok(pull.at(-1).view.z > 130);
+    assert.ok(during(8900, 9300).every((v) => v.view === null), 'the next clip has no camera');
+    assert.ok(game.commands.includes('spec_mode 4') && game.commands.includes('spec_mode 2'));
+  } finally {
+    game.stop();
+    await link.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { DEFAULT_CAMERA } from './record/camera.js';
 
 const DEFAULTS = {
   steamId: '',
@@ -27,6 +28,8 @@ const DEFAULTS = {
     slowMotionBefore: 0.4, // seconds of the clip before the kill that play slowed…
     slowMotionAfter: 0.3, // …and after it
   },
+  // Camera moves around highlight clips (src/record/camera.js has every setting)
+  camera: DEFAULT_CAMERA,
   autoRender: false,
   cleanup: {
     deleteStagedDemo: true, // the demo copy in game/csgo/cs2reel, as soon as recording ends
@@ -104,6 +107,7 @@ export function loadConfig(file = process.env.CS2_REEL_CONFIG || 'config.json') 
     reel: { ...DEFAULTS.reel, ...fromFile.reel },
     effects: { ...DEFAULTS.effects, ...fromFile.effects },
     cleanup: { ...DEFAULTS.cleanup, ...fromFile.cleanup },
+    camera: mergeCamera(fromFile.camera),
     highlights: {
       ...DEFAULTS.highlights,
       ...fromFile.highlights,
@@ -125,4 +129,12 @@ export function requireFields(cfg, fields) {
   if (missing.length) {
     throw new Error(`Missing config: ${missing.join(', ')} (set them in config.json, see config.example.json)`);
   }
+}
+
+function mergeCamera(c = {}) {
+  const out = { ...DEFAULT_CAMERA, ...c };
+  for (const [k, v] of Object.entries(DEFAULT_CAMERA)) {
+    if (v && typeof v === 'object' && !Array.isArray(v)) out[k] = { ...v, ...c[k] };
+  }
+  return out;
 }
