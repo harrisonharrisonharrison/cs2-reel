@@ -18,6 +18,15 @@ const DEFAULTS = {
   // Clip scoring for frag movies: minScore, the rules in src/highlights.js (DEFAULT_RULES),
   // and weights to override any of DEFAULT_WEIGHTS, e.g. { "weights": { "knife": 12 } }.
   highlights: { minScore: 10, weights: {} },
+  // Motion blur, and slow motion on kills where speed is the impressive part (src/record/effects.js)
+  effects: {
+    motionBlur: true, // blend the extra recorded frames (record.fps / reel.fps of them)
+    slowMotion: true,
+    slowMotionTags: ['FLICK', 'ONE TAP'], // kills with any of these tags slow down
+    slowMotionSpeed: 0.25,
+    slowMotionBefore: 0.4, // seconds of the clip before the kill that play slowed…
+    slowMotionAfter: 0.3, // …and after it
+  },
   autoRender: false,
   cleanup: {
     deleteStagedDemo: true, // the demo copy in game/csgo/cs2reel, as soon as recording ends
@@ -31,7 +40,9 @@ const DEFAULTS = {
     port: 31337,
     width: 1920,
     height: 1080,
-    fps: 60,
+    // Recording frame rate: 4 frames per reel frame (reel.fps 60) gives effects.js its motion
+    // blur and smooth 0.25× slow motion. Recording takes about 4× longer than at 60.
+    fps: 240,
     launchOptions: '-steam -insecure +sv_lan 1 -window -console -novid',
     launchTimeoutSeconds: 240,
     prerollSeconds: 2, // demo plays this long before each clip so the camera settles
@@ -91,6 +102,7 @@ export function loadConfig(file = process.env.CS2_REEL_CONFIG || 'config.json') 
     clip: { ...DEFAULTS.clip, ...fromFile.clip },
     record: { ...DEFAULTS.record, ...fromFile.record },
     reel: { ...DEFAULTS.reel, ...fromFile.reel },
+    effects: { ...DEFAULTS.effects, ...fromFile.effects },
     cleanup: { ...DEFAULTS.cleanup, ...fromFile.cleanup },
     highlights: {
       ...DEFAULTS.highlights,

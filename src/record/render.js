@@ -54,7 +54,7 @@ export async function reelTarget(target, cfg, { log = console.log, onlyHighlight
   if (!fs.existsSync(manifest)) throw new Error(`No recording yet for ${target}: run "record ${target}" first.`);
   const recording = JSON.parse(fs.readFileSync(manifest, 'utf8'));
   const out = onlyHighlights ? reelPath.replace(/\.mp4$/, '-best.mp4') : reelPath;
-  const result = await buildReel(readPlan(clipsPath, cfg), recording, { recordingDir, out, reel: cfg.reel, log, onlyHighlights });
+  const result = await buildReel(readPlan(clipsPath, cfg), recording, { recordingDir, out, reel: cfg.reel, effects: cfg.effects, highlights: cfg.highlights, log, onlyHighlights });
   await cleanupAfterReel(paths, cfg, { log });
   return result;
 }

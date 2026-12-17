@@ -192,6 +192,36 @@ to best, so the best round comes last; `date` keeps the order you played them in
 best first. `--top N` keeps the N best clips, whole rounds at a time. Highlights that were never
 recorded are listed so you can record them with `record --best`.
 
+## Motion blur and slow motion
+
+Clips are recorded at 240 fps (`record.fps`), four frames for every frame of the 60 fps reel, and
+the reel step uses the extra frames two ways:
+
+- **Motion blur:** at normal speed, each reel frame blends four recorded frames, like a film
+  camera's shutter (`effects.motionBlur`).
+- **Slow motion on the kills where speed is the point:** around a kill tagged `FLICK` or `ONE TAP`
+  (see Highlights), the clip drops to 0.25× from 0.4 s before the kill to 0.3 s after it. At that
+  speed every recorded frame is shown once, so slow motion is made of real frames, not
+  in-between ones ffmpeg guesses. The game sound slows with it and drops in pitch.
+
+Both apply to match reels and frag movies. Settings, under `effects`:
+
+```json
+"effects": {
+  "motionBlur": true,
+  "slowMotion": true,
+  "slowMotionTags": ["FLICK", "ONE TAP"],
+  "slowMotionSpeed": 0.25,
+  "slowMotionBefore": 0.4,
+  "slowMotionAfter": 0.3
+}
+```
+
+Recording at 240 fps takes about four times as long as at 60, and the clip files are bigger. For
+smooth slow motion, `record.fps` must be at least `reel.fps / slowMotionSpeed` (60 / 0.25 = 240).
+Clips recorded at 60 fps get no blur, and their slow motion repeats frames (the reel step warns).
+Re-record them to get both.
+
 ## Disk space and cleanup
 
 A demo is 100–300 MB, and cs2-reel briefly holds two copies of each one. Here is what each file is

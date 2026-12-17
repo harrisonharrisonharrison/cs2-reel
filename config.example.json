@@ -19,13 +19,24 @@
     "minScore": 10,
     "weights": {}
   },
+  "effects": {
+    "motionBlur": true,
+    "slowMotion": true,
+    "slowMotionTags": [
+      "FLICK",
+      "ONE TAP"
+    ],
+    "slowMotionSpeed": 0.25,
+    "slowMotionBefore": 0.4,
+    "slowMotionAfter": 0.3
+  },
   "autoRender": false,
   "record": {
     "hlaePath": "C:\\Program Files (x86)\\HLAE\\HLAE.exe",
     "cs2Path": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Counter-Strike Global Offensive",
     "width": 1920,
     "height": 1080,
-    "fps": 60,
+    "fps": 240,
     "prerollSeconds": 2,
     "ffmpegArgs": "-c:v libx264 -preset fast -crf 16 -pix_fmt yuv420p",
     "gameCommands": [

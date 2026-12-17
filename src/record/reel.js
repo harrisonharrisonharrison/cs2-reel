@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { blendFrames, effectsGraph, slowRanges } from './effects.js';
 
 const FONT_CANDIDATES = [
   'C:/Windows/Fonts/arialbd.ttf',
@@ -80,9 +81,10 @@ function drawText(file, { size, y, box = true }) {
 /**
  * Builds one video from a title card (optional) and segments.
  * @param title lines for the title card, or null for none
- * @param segments [{video, audio|null, label|null}] with absolute paths
+ * @param segments [{video, audio|null, label|null, slow?: [{start, end}], captureFps?}] with absolute paths
+ * @param effects cfg.effects: motion blur and slow motion (see effects.js)
  */
-export async function buildVideo({ title, segments, workDir, out, reel, log = console.log }) {
+export async function buildVideo({ title, segments, workDir, out, reel, effects, log = console.log }) {
   const { width: W, height: H, fps } = reel;
   if (!segments.length) throw new Error('Nothing to put in the video: no recorded clips.');
   fs.rmSync(workDir, { recursive: true, force: true });
@@ -120,11 +122,28 @@ export async function buildVideo({ title, segments, workDir, out, reel, log = co
       parts.push('seg_000.mp4');
     }
 
+    let warnedChoppy = false;
     for (const [i, segment] of segments.entries()) {
       const n = i + 1;
-      const d = await durationOf(reel.ffprobePath, segment.video);
+      const src = await durationOf(reel.ffprobePath, segment.video);
+      const ranges = (segment.slow ?? [])
+        .map((r) => ({ start: Math.min(r.start, src), end: Math.min(r.end, src) }))
+        .filter((r) => r.end > r.start);
+      const speed = effects?.slowMotionSpeed ?? 0.25;
+      const { graph, outDuration: d } = effectsGraph({
+        duration: src,
+        ranges,
+        captureFps: segment.captureFps,
+        outputFps: fps,
+        speed,
+        motionBlur: Boolean(effects?.motionBlur),
+      });
+      if (ranges.length && blendFrames(segment.captureFps, fps) * speed < 1 && !warnedChoppy) {
+        warnedChoppy = true;
+        log(`slow motion at ${speed}× needs record.fps of at least ${Math.ceil(fps / speed)} to stay smooth (this clip: ${segment.captureFps ?? '?'} fps)`);
+      }
       const f = Math.min(reel.fadeSeconds, d / 4);
-      log(`video: part ${n}/${segments.length} (${d.toFixed(1)}s)`);
+      log(`video: part ${n}/${segments.length} (${d.toFixed(1)}s${ranges.length ? `, ${ranges.length} slow-motion moment(s)` : ''})`);
 
       const vf = [fit];
       if (reel.labels && text && segment.label) {
@@ -133,12 +152,13 @@ export async function buildVideo({ title, segments, workDir, out, reel, log = co
         vf.push(`${drawText(name, { size: Math.round(H / 30), y: `h-${Math.round(H / 7)}` })}:enable='lt(t,${reel.labelSeconds})'`);
       }
       vf.push(...fades('fade', f, d));
-      const af = ['aresample=48000', ...fades('afade', f, d)].join(',');
+      const af = ['anull', ...fades('afade', f, d)].join(',');
+      const filter = [...graph, `[vfx]${vf.join(',')}[v]`, `[afx]${af}[a]`].join(';');
 
       const seg = `seg_${String(n).padStart(3, '0')}.mp4`;
       await run(reel.ffmpegPath, ['-y', '-i', segment.video,
-        ...(segment.audio ? ['-i', segment.audio] : ['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo']),
-        '-map', '0:v:0', '-map', '1:a:0', '-vf', vf.join(','), '-af', af, '-t', d.toFixed(3), ...encode, seg], { cwd: workDir });
+        ...(segment.audio ? ['-i', segment.audio] : ['-f', 'lavfi', '-t', src.toFixed(3), '-i', 'anullsrc=r=48000:cl=stereo']),
+        '-filter_complex', filter, '-map', '[v]', '-map', '[a]', '-t', d.toFixed(3), ...encode, seg], { cwd: workDir });
       parts.push(seg);
     }
 
@@ -153,7 +173,7 @@ export async function buildVideo({ title, segments, workDir, out, reel, log = co
 }
 
 /** The recorded clips of one match (only the highlights with onlyHighlights). */
-export function reelSegments(plan, recording, recordingDir, { onlyHighlights = false } = {}) {
+export function reelSegments(plan, recording, recordingDir, { onlyHighlights = false, effects, highlights } = {}) {
   return recording.clips
     .map((rec) => ({ rec, clip: plan.clips.find((c) => c.index === rec.index) }))
     .filter(({ clip }) => !onlyHighlights || clip?.highlight)
@@ -161,6 +181,8 @@ export function reelSegments(plan, recording, recordingDir, { onlyHighlights = f
       video: path.resolve(recordingDir, rec.video),
       audio: rec.audio ? path.resolve(recordingDir, rec.audio) : null,
       label: clip ? clipLabel(clip) : null,
+      captureFps: recording.fps,
+      slow: slowRanges(clip, { startedAtTick: rec.startedAtTick, tickRate: plan.tickRate, effects, highlights }),
     }));
 }
 
@@ -168,10 +190,10 @@ export function reelSegments(plan, recording, recordingDir, { onlyHighlights = f
  * @param plan clips.json
  * @param recording recording.json (paths relative to recordingDir)
  */
-export async function buildReel(plan, recording, { recordingDir, out, reel, log = console.log, onlyHighlights = false }) {
-  const segments = reelSegments(plan, recording, recordingDir, { onlyHighlights });
+export async function buildReel(plan, recording, { recordingDir, out, reel, effects, highlights, log = console.log, onlyHighlights = false }) {
+  const segments = reelSegments(plan, recording, recordingDir, { onlyHighlights, effects, highlights });
   if (!segments.length) {
     throw new Error(onlyHighlights ? 'None of the recorded clips is a highlight.' : 'Nothing to put in the reel: no clips were recorded.');
   }
-  return buildVideo({ title: titleLines(plan), segments, workDir: path.join(recordingDir, 'reel-work'), out, reel, log });
+  return buildVideo({ title: titleLines(plan), segments, workDir: path.join(recordingDir, 'reel-work'), out, reel, effects, log });
 }

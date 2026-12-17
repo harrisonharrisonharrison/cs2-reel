@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { readPlan } from './record/render.js';
 import { buildVideo, clipLabel } from './record/reel.js';
+import { slowRanges } from './record/effects.js';
 
 function readJson(file) {
   try {
@@ -41,7 +42,13 @@ export function collectHighlights(cfg, { sinceMs, matchIds, minScore, now = Date
         continue;
       }
       const audio = rec.audio && path.join(recordingDir, rec.audio);
-      items.push({ matchId: id, map: plan.map, player: plan.player, when, clip, video, audio: audio && fs.existsSync(audio) ? audio : null });
+      items.push({
+        matchId: id, map: plan.map, player: plan.player, when, clip, video,
+        audio: audio && fs.existsSync(audio) ? audio : null,
+        captureFps: recording.fps,
+        startedAtTick: rec.startedAtTick,
+        tickRate: plan.tickRate,
+      });
     }
   }
   return { items, notRecorded };
@@ -104,7 +111,14 @@ export async function buildFragMovie(cfg, { out, top, order, sinceMs, matchIds, 
   const file = out ?? path.join(cfg.dataDir, 'fragmovies', `fragmovie-${stamp}.mp4`);
   const result = await buildVideo({
     title: lines,
-    segments: chosen.map((it) => ({ video: it.video, audio: it.audio, label: fragMovieLabel(it) })),
+    segments: chosen.map((it) => ({
+      video: it.video,
+      audio: it.audio,
+      label: fragMovieLabel(it),
+      captureFps: it.captureFps,
+      slow: slowRanges(it.clip, { startedAtTick: it.startedAtTick, tickRate: it.tickRate, effects: cfg.effects, highlights: cfg.highlights }),
+    })),
+    effects: cfg.effects,
     workDir: path.join(cfg.dataDir, 'fragmovies', 'work'),
     out: file,
     reel: cfg.reel,
