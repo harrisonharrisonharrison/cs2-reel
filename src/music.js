@@ -9,7 +9,7 @@
 // down or cut between kills, so the clips still play out.
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { pieces } from './record/effects.js';
 
@@ -88,33 +88,75 @@ export function beatsFile(song) {
   return song.replace(/\.[^.\\/]+$/, '') + '.beats.json';
 }
 
-/** The song's beats, from the cache or by running tools/beats.py. */
-export function songBeats(song, { music, ffmpegPath = 'ffmpeg', log = console.log, force = false }) {
+/** The song's cached beats, if the cache is there and was made from this version of the song. */
+export function cachedBeats(song) {
   const cache = beatsFile(song);
   const stat = fs.statSync(song);
   const source = { size: stat.size, mtimeMs: Math.round(stat.mtimeMs) };
-  if (!force && fs.existsSync(cache)) {
-    try {
-      const cached = JSON.parse(fs.readFileSync(cache, 'utf8'));
-      if (cached.version === BEATS_VERSION && cached.source?.size === source.size && cached.source?.mtimeMs === source.mtimeMs) return cached;
-    } catch {
-      // analyse again
-    }
+  if (!fs.existsSync(cache)) return { beats: null, source };
+  try {
+    const cached = JSON.parse(fs.readFileSync(cache, 'utf8'));
+    if (cached.version === BEATS_VERSION && cached.source?.size === source.size && cached.source?.mtimeMs === source.mtimeMs) return { beats: cached, source };
+  } catch {
+    // analyse again
   }
-  log(`music: finding the beats in ${path.basename(song)}…`);
+  return { beats: null, source };
+}
+
+function beatsArgs(song, ffmpegPath) {
+  return [BEATS_SCRIPT, song, '--out', `${beatsFile(song)}.part`, '--ffmpeg', ffmpegPath];
+}
+
+function pythonMissing(music) {
+  return new Error(`Python not found ("${music.python}"). Install Python 3 and run "pip install librosa", or set music.python.`);
+}
+
+function saveBeats(song, source) {
+  const cache = beatsFile(song);
   const tmp = `${cache}.part`;
-  const r = spawnSync(music.python, [BEATS_SCRIPT, song, '--out', tmp, '--ffmpeg', ffmpegPath], { encoding: 'utf8' });
-  if (r.error?.code === 'ENOENT') {
-    throw new Error(`Python not found ("${music.python}"). Install Python 3 and run "pip install librosa", or set music.python.`);
-  }
-  if (r.status !== 0) {
-    fs.rmSync(tmp, { force: true });
-    throw new Error(`Beat detection failed: ${(r.stderr || r.stdout || '').trim().split('\n').at(-1)}`);
-  }
   const beats = { ...JSON.parse(fs.readFileSync(tmp, 'utf8')), source };
   fs.writeFileSync(cache, JSON.stringify(beats));
   fs.rmSync(tmp, { force: true });
   return beats;
+}
+
+/** The song's beats, from the cache or by running tools/beats.py. */
+export function songBeats(song, { music, ffmpegPath = 'ffmpeg', log = console.log, force = false }) {
+  const { beats, source } = cachedBeats(song);
+  if (beats && !force) return beats;
+  log(`music: finding the beats in ${path.basename(song)}…`);
+  const r = spawnSync(music.python, beatsArgs(song, ffmpegPath), { encoding: 'utf8' });
+  if (r.error?.code === 'ENOENT') throw pythonMissing(music);
+  if (r.status !== 0) {
+    fs.rmSync(`${beatsFile(song)}.part`, { force: true });
+    throw new Error(`Beat detection failed: ${(r.stderr || r.stdout || '').trim().split('\n').at(-1)}`);
+  }
+  return saveBeats(song, source);
+}
+
+/** songBeats without blocking: for the web interface, which keeps serving while Python works. */
+export function songBeatsAsync(song, { music, ffmpegPath = 'ffmpeg', log = console.log, force = false }) {
+  const { beats, source } = cachedBeats(song);
+  if (beats && !force) return Promise.resolve(beats);
+  log(`music: finding the beats in ${path.basename(song)}…`);
+  return new Promise((resolve, reject) => {
+    const child = spawn(music.python, beatsArgs(song, ffmpegPath), { stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    child.stdout.on('data', (d) => (out += d));
+    child.stderr.on('data', (d) => (out += d));
+    child.on('error', (e) => reject(e.code === 'ENOENT' ? pythonMissing(music) : e));
+    child.on('close', (code) => {
+      if (code !== 0) {
+        fs.rmSync(`${beatsFile(song)}.part`, { force: true });
+        return reject(new Error(`Beat detection failed: ${out.trim().split('\n').at(-1)}`));
+      }
+      try {
+        resolve(saveBeats(song, source));
+      } catch (err) {
+        reject(err);
+      }
+    });
+  });
 }
 
 /**

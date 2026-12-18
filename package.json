@@ -5,7 +5,8 @@
   "main": "index.js",
   "scripts": {
     "test": "node --test",
-    "start": "node src/cli.js"
+    "start": "node src/cli.js",
+    "ui": "node src/cli.js ui"
   },
   "keywords": [],
   "author": "",

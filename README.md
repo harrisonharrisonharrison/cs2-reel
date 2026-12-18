@@ -56,6 +56,37 @@ Output goes to `data/matches/<matchId>/`: `match.dem` and `clips.json`. `data/st
 share code seen and the status of each match. Each step is skipped when its output already exists, so a failed
 match can be retried with `fetch`.
 
+## Web interface
+
+```bash
+npm run ui                         # or: node src/cli.js ui [--port 4317]
+```
+
+Then open http://127.0.0.1:4317. It runs the same functions as the commands below, from a browser:
+
+- **Matches:** every match in `data/matches` with where it stands (downloaded, ready to record, part
+  recorded, recorded, rendered, failed and why), its kills, highlights, recorded clips and size on
+  disk. **Fetch new matches** does what `poll` does; a share code in the box does what `fetch` does.
+  If the bot needs a Steam Guard code, the page asks for it.
+- **Jobs:** record, render and build-reel jobs go into one queue and run one at a time (recording
+  takes over the game, rendering takes every core). Tick several matches to queue them all at once,
+  with "highlights only" for `--best` and a song for `--music`. The panel on the right shows each
+  job's log as it runs; a job that's still waiting can be cancelled.
+- **A match's page:** the reel in a player, each recorded clip, the clips with their scores and
+  why, and a skip box per clip (the same as `skip`).
+- **Delete:** the demo, the recordings, the reel or the whole match, each after a dialog that lists
+  the files and how much space they free. Nothing is deleted while a job for that match is queued
+  or running.
+- **Frag movie:** the options of `fragmovie`, and the frag movies built so far in a player.
+
+The server only listens on 127.0.0.1, and only answers requests addressed to it by that name. It
+never serves `config.json`, and the Steam API key, auth code and bot password (and the bot's saved
+login) are blanked out of every log line and error it shows. Edits to `config.json` apply to the
+next job without restarting it.
+
+To try it without any matches of your own: `node test/helpers/fixture.js /tmp/fixture` makes a data
+folder with made-up matches and recordings, then `CS2_REEL_CONFIG=/tmp/fixture/config.json npm run ui`.
+
 ## clips.json
 
 ```jsonc

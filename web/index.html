@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>cs2-reel</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="#/matches" aria-label="cs2-reel home">
+      <img src="icon.svg" alt="" width="22" height="22">
+      <span>cs2-reel</span>
+    </a>
+    <nav class="tabs" aria-label="Sections">
+      <a href="#/matches" data-tab="matches">Matches</a>
+      <a href="#/timeline" data-tab="timeline">Timeline</a>
+      <a href="#/fragmovie" data-tab="fragmovie">Frag movie</a>
+    </nav>
+    <div class="topbar-right">
+      <span id="conn" class="conn" title="Live connection to the server"><i></i><span>connecting</span></span>
+      <button id="jobs-toggle" class="btn ghost" aria-expanded="true" aria-controls="jobs">
+        Jobs <span id="jobs-badge" class="badge" hidden>0</span>
+      </button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <main id="view" tabindex="-1"></main>
+
+    <aside id="jobs" class="jobs" aria-label="Job queue">
+      <div class="jobs-head">
+        <h2>Jobs</h2>
+        <button id="jobs-clear" class="btn ghost small" title="Forget finished jobs">Clear finished</button>
+      </div>
+      <ol id="job-list" class="job-list"></ol>
+      <div class="log-head">
+        <h3 id="log-title">Log</h3>
+        <label class="small-check"><input type="checkbox" id="log-follow" checked> follow</label>
+      </div>
+      <pre id="log" class="log" aria-live="polite"></pre>
+    </aside>
+  </div>
+
+  <dialog id="confirm" class="dialog">
+    <form method="dialog">
+      <h2 id="confirm-title">Are you sure?</h2>
+      <div id="confirm-body"></div>
+      <div class="dialog-actions">
+        <button value="cancel" class="btn ghost" autofocus>Cancel</button>
+        <button value="ok" id="confirm-ok" class="btn danger">Delete</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="prompt" class="dialog">
+    <form method="dialog" id="prompt-form">
+      <h2>Steam Guard</h2>
+      <p id="prompt-question"></p>
+      <input id="prompt-answer" autocomplete="one-time-code" spellcheck="false" required>
+      <div class="dialog-actions">
+        <button value="ok" class="btn primary">Send</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toasts" class="toasts" aria-live="assertive"></div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
