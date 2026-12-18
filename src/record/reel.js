@@ -198,7 +198,7 @@ export async function buildVideo({ title, segments, workDir, out, reel, effects,
       const d = (frames + hold) / fps;
       const f = Math.min(reel.fadeSeconds, d / 4);
       const endFade = last ? Math.min(Math.max(f, reel.endFadeSeconds ?? 0), d / 2) : f;
-      const notes = [ranges.length && `${ranges.length} slow-motion moment(s)`, synced && `kill on the ${synced.kind} at ${synced.kill.toFixed(2)}s`].filter(Boolean);
+      const notes = [ranges.length && `${ranges.length} slow-motion moment(s)`, synced && `kill on the ${synced.kind === 'phrase' ? 'phrase start' : synced.kind} at ${synced.kill.toFixed(2)}s`].filter(Boolean);
       log(`video: part ${n}/${segments.length} (${d.toFixed(1)}s${notes.length ? `, ${notes.join(', ')}` : ''})`);
 
       const vf = [fit, `tpad=stop_mode=clone:stop_duration=${(1 + hold / fps).toFixed(3)}`];
@@ -250,11 +250,12 @@ export async function buildVideo({ title, segments, workDir, out, reel, effects,
     if (measured != null) log(`sound: ${measured.toFixed(1)} LUFS mixed → ${reel.loudness} LUFS, peaks held under ${reel.truePeak ?? -1} dB`);
     if (music) {
       const kills = sync.segments.filter((s) => s.synced).map((s) => s.synced);
-      musicInfo = { song: music.song, tempo: music.beats.tempo, offset: sync.offset, synced: kills.length, drops: sync.drops, kills };
+      musicInfo = { song: music.song, tempo: music.beats.tempo, offset: sync.offset, synced: kills.length, drops: sync.drops, kills, cuts: sync.cuts, cutsOnBeat: sync.cutsOnBeat };
       const withKill = segments.filter((s) => s.sync?.keyKill != null).length;
       const inReel = dropsIn(music.beats, sync.offset, length);
       log(`music: ${path.basename(music.song)} (${Math.round(music.beats.tempo)} BPM, from ${sync.offset.toFixed(1)}s): ${kills.length} of ${withKill} kills on the beat` +
-        (inReel ? `, ${sync.drops} of ${inReel} drop(s) on a kill` : ''));
+        (inReel ? `, ${sync.drops} of ${inReel} drop(s) on a kill` : '') +
+        (sync.cuts ? `, ${sync.cutsOnBeat} of ${sync.cuts} cuts on the beat` : ''));
     }
     const total = await durationOf(reel.ffprobePath, outAbs);
     log(`video: ${outAbs} (${total.toFixed(1)}s)`);

@@ -1,12 +1,12 @@
-// Music under the reel, with a kill landing on a beat every now and then.
+// Music under the reel: kills on the song's drops and phrase starts, cuts on its beats.
 //
 // tools/beats.py (librosa) finds the song's beats, bars (downbeats), accents and drops once;
 // the result is cached next to the song as <song>.beats.json. While the reel is put together,
-// planSync walks through the clips and, now and then (music.minGapSeconds apart at least),
-// moves a clip's key kill onto a strong beat. It does that only by trimming the dead time
-// around kills: the start of the clip (keeping minLeadSeconds before the kill) and the end
-// of the clip before it (keeping minTailSeconds after its last kill). Nothing is sped up,
-// slowed down or cut between kills, so the clips still play out.
+// planSync puts the drops on the best kills in reach, then a kill on each phrase start
+// (every music.phraseBars bars) it can reach, then every cut between clips onto a beat. It does
+// that only by trimming dead time: the start of a clip (keeping minLeadSeconds before its first
+// kill) and its end (keeping minTailSeconds after its last kill). Nothing is sped up, slowed
+// down or cut between kills, so the clips still play out.
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -27,12 +27,12 @@ export const DEFAULT_MUSIC = {
   startOnDownbeat: true, // then start the song so a bar begins exactly when the first clip does
   fadeOutSeconds: 2.5,
   sync: true,
-  minGapSeconds: 10, // at most one kill on the beat per this many seconds of video
+  phraseBars: 4, // kills land on phrase starts: every this many bars (8 for fewer hits)
+  cutOn: 'beat', // cuts between clips land on a 'beat', a 'bar', or anywhere (false)
   minScore: 0, // only clips scoring at least this get synced
   minLeadSeconds: 1.5, // of a clip, always kept before its first kill
   minTailSeconds: 1.0, // of a clip, always kept after its last kill
   maxTrimSeconds: 2.0, // most taken off either end of a clip
-  onlyStrongBeats: false, // true: only bars, accents, lifts and drops; false: any beat if no strong one fits
   dropsFirst: true, // start the song where its drops land on the best kills in reach
   dropFlash: true, // a strong white flash (0.7, fading) on a kill that lands on a drop
   beatFlash: 0.35, // strength of the short flash on a kill that lands on any other beat (0 = none)
@@ -179,7 +179,7 @@ export function syncInfo(clip, { startedAtTick, tickRate = 64, camera, slow = []
 }
 
 // ---------- the plan ----------
-const PRIORITY = { drop: 3, lift: 2.5, downbeat: 2, accent: 1.5, beat: 0.5 };
+const PRIORITY = { drop: 3, lift: 2.5, phrase: 2, downbeat: 2, accent: 1.5, beat: 0.5 };
 const TRIM_COST = 0.75; // per second trimmed: a strong beat is worth trimming a little more for
 const KEY_BONUS = 0.25; // when two of a clip's kills could land, a little extra for its key kill
 
@@ -198,6 +198,19 @@ export function beatTargets(beats, { onlyStrongBeats = false } = {}) {
   mark(beats.lifts, 'lift');
   mark(beats.drops, 'drop');
   return [...kind].map(([ms, k]) => ({ time: ms / 1000, kind: k })).sort((a, b) => a.time - b.time);
+}
+
+/**
+ * Phrase starts (song times): every `bars` bars, counted from `phase` (a song time; the downbeat
+ * nearest it starts a phrase).
+ */
+export function phraseStarts(beats, phase, bars = 4) {
+  const d = beats.downbeats ?? [];
+  if (!d.length || !(bars >= 1)) return [];
+  let i0 = 0;
+  for (let i = 1; i < d.length; i++) if (Math.abs(d[i] - phase) < Math.abs(d[i0] - phase)) i0 = i;
+  const step = Math.round(bars);
+  return d.filter((_, i) => (((i - i0) % step) + step) % step === 0);
 }
 
 /** The song's drops, strongest first in value, in song order. */
@@ -282,6 +295,77 @@ function anchorsAt(offset, facts, drops, { startAt, maxScore }) {
 }
 
 /**
+ * Moves each cut between clips (and the reel's end) onto a beat, by how the trim is spread.
+ *
+ * Between two synced kills the total trimmed is fixed: it's what puts the second kill on its beat.
+ * Here it is only redistributed over the clip ends and starts in between, so the synced kills stay
+ * exactly where they are while each cut lands on the latest beat it can reach. After the last
+ * synced kill nothing is fixed, and each cut moves back to the beat before it (at most one beat).
+ * Nothing is trimmed past a clip's own slack. Marks plan[i].cutOnBeat.
+ */
+function alignCuts(plan, facts, beatsReel, startAt) {
+  const n = facts.length;
+  let total = 0;
+  let onBeat = 0;
+  if (!n) return { total, onBeat };
+  const syncs = plan.map((p, i) => (p.synced ? i : -1)).filter((i) => i >= 0);
+  let before = 0; // trimmed in the blocks already done
+  let prev = -1;
+  for (const b of [...syncs, null]) {
+    // the trimmable ends and starts of this block, with the cut after each clip's end
+    const items = [];
+    const entry = (i, side) => ({ i, side, avail: side === 'start' ? facts[i].startSlack : facts[i].endSlack });
+    if (prev >= 0) items.push(entry(prev, 'end'), { cut: prev });
+    for (let j = prev + 1; j < (b ?? n); j++) items.push(entry(j, 'start'), entry(j, 'end'), { cut: j });
+    if (b !== null) items.push(entry(b, 'start'));
+    const entries = items.filter((x) => !('cut' in x));
+    const T = b === null ? null : entries.reduce((s, e) => s + plan[e.i][e.side === 'start' ? 'trimStart' : 'trimEnd'], 0);
+    for (const e of entries) plan[e.i][e.side === 'start' ? 'trimStart' : 'trimEnd'] = 0;
+
+    let cum = 0;
+    let since = []; // entries since the last cut
+    const give = (amount) => {
+      // end of the clip first (dead time after its kills), then its start
+      for (const e of [...since].sort((x, y) => (x.side === 'end' ? -1 : 0) - (y.side === 'end' ? -1 : 0))) {
+        const take = Math.min(e.avail, amount);
+        if (take <= 0) continue;
+        plan[e.i][e.side === 'start' ? 'trimStart' : 'trimEnd'] += take;
+        e.avail -= take;
+        amount -= take;
+      }
+    };
+    for (let k = 0; k < items.length; k++) {
+      const it = items[k];
+      if (!('cut' in it)) {
+        since.push(it);
+        continue;
+      }
+      const cap = since.reduce((s, e) => s + e.avail, 0);
+      const after = items.slice(k + 1).filter((x) => !('cut' in x)).reduce((s, e) => s + e.avail, 0);
+      const lb = T === null ? cum : Math.max(cum, T - after);
+      const ub = T === null ? cum + cap : Math.min(T, cum + cap);
+      const base = facts[it.cut].start + facts[it.cut].length - before; // this cut with nothing trimmed here
+      let target = null;
+      for (const y of beatsReel) {
+        if (y > base - lb + 1e-9) break;
+        if (y >= base - ub - 1e-9 && y > startAt) target = y; // the latest beat in reach
+      }
+      const next = target === null ? (T === null ? cum : lb) : base - target;
+      give(next - cum);
+      cum = next;
+      since = [];
+      total++;
+      plan[it.cut].cutOnBeat = target !== null;
+      if (target !== null) onBeat++;
+    }
+    if (T !== null) give(T - cum); // the synced clip's own start takes the rest
+    before += T ?? cum;
+    prev = b;
+  }
+  return { total, onBeat };
+}
+
+/**
  * @param segments [{duration, slow, kills, syncKills, keyKill, score, protectStart, protectEnd}] (seconds of recording)
  * @param beats the song's analysis
  * @param startAt reel time where the first clip starts (the title card's length)
@@ -304,20 +388,30 @@ export function planSync(segments, beats, { music, fps, speed = 0.25, startAt = 
     const starts = m.startOnDownbeat
       ? (beats.downbeats ?? []).filter((b) => b >= base + startAt - 1e-6 && b <= (beats.duration ?? Infinity) - 5).map((b) => b - startAt)
       : [base];
+    const songPhrases = phraseStarts(beats, drops[0].time, m.phraseBars);
+    const onPhrase = (t) => songPhrases.some((x) => Math.abs(x - t) < 0.05);
     let best = { value: 0, offset, anchors };
     for (const off of starts) {
       const { anchors: an, value } = anchorsAt(off, facts, drops, { startAt, maxScore });
       if (!an.size) continue;
       const songLeft = (beats.duration ?? Infinity) - off;
-      const v = value - 0.01 * (off - (starts[0] ?? 0)) - 0.2 * Math.max(0, reelLength - songLeft);
+      const v = value - 0.01 * (off - (starts[0] ?? 0)) - 0.2 * Math.max(0, reelLength - songLeft) -
+        (m.startOnDownbeat && !onPhrase(off + startAt) ? 0.75 : 0); // the music starts a phrase, if it can
       if (v > best.value + 1e-9) best = { value: v, offset: off, anchors: an };
     }
     ({ offset, anchors } = best);
   }
 
-  // 2. Clip by clip: drops on their kills, and a kill on a beat now and then in between.
-  const targets = beatTargets(beats, m)
-    .map((b) => ({ ...b, reel: b.time - offset }))
+  // 2. Clip by clip: drops on their kills, and in between a kill on a phrase start where one is in
+  //    reach. Phrases are counted from the song's first drop (where the song itself starts one),
+  //    or else from where the reel's music starts.
+  const kindAt = new Map(beatTargets(beats).map((b) => [Math.round(b.time * 1000), b.kind]));
+  const phase = drops.length ? drops[0].time : offset + startAt;
+  const targets = phraseStarts(beats, phase, m.phraseBars)
+    .map((time) => {
+      const k = kindAt.get(Math.round(time * 1000));
+      return { time, kind: k === 'drop' || k === 'lift' ? k : 'phrase', reel: time - offset };
+    })
     .filter((b) => b.reel >= startAt && b.time <= (beats.duration ?? Infinity) - 0.25);
   const plan = facts.map(() => ({ trimStart: 0, trimEnd: 0, synced: null }));
   const anchorIdx = [...anchors.keys()].sort((a, b) => a - b);
@@ -338,15 +432,15 @@ export function planSync(segments, beats, { music, fps, speed = 0.25, startAt = 
         let best = null;
         for (const c of f.cands) {
           const K = c.reel - compressed;
-          if (K - lastSync < m.minGapSeconds) continue;
-          if (next !== undefined && anchors.get(next).R - K < m.minGapSeconds / 2) continue;
-          let lo = K - poolTotal;
+          let lo = Math.max(K - poolTotal, lastSync + 1e-3); // a phrase after the last hit
+          if (next !== undefined && K >= anchors.get(next).R) continue;
           let hi = K;
           if (next !== undefined) {
             // whatever this takes, the next drop must still be reachable afterwards
             const left = facts[next].cands.length ? anchors.get(next).c.reel - compressed - anchors.get(next).R : 0;
             lo = Math.max(lo, K - left);
             hi = Math.min(hi, K - (left - slackBetween(facts, i, next)));
+            hi = Math.min(hi, anchors.get(next).R - 1e-3); // and before that drop
           }
           for (const b of targets) {
             if (b.reel < lo - 1e-9 || b.reel > hi + 1e-9) continue;
@@ -380,9 +474,15 @@ export function planSync(segments, beats, { music, fps, speed = 0.25, startAt = 
     if (f.endSlack > 0) pool.push({ i, side: 'end', avail: f.endSlack });
   }
 
+  // 2b. Cuts on the beat (see alignCuts).
+  const cutBeats = !m.sync ? [] : m.cutOn === 'bar' ? beats.downbeats ?? [] : m.cutOn ? beats.beats ?? [] : [];
+  const cuts = alignCuts(plan, facts, cutBeats.map((t) => t - offset).filter((t) => t > startAt), startAt);
+
   // 3. Whole frames: each clip gets an exact frame count, and a synced clip's start is nudged by
-  //    the fraction of a frame that rounding left, so its kill lands on the beat exactly.
+  //    the fraction of a frame that rounding left, so its kill lands on the beat exactly. Frame
+  //    counts follow the exact cut times, so rounding never adds up along the reel.
   let frame = Math.round(startAt * fps);
+  let exact = startAt; // where the next clip starts, before rounding to frames
   for (let i = 0; i < n; i++) {
     const f = facts[i];
     const p = plan[i];
@@ -401,10 +501,12 @@ export function planSync(segments, beats, { music, fps, speed = 0.25, startAt = 
         frame -= k;
       }
       p.synced.kill = +at().toFixed(3);
+      exact = frame / fps; // the nudge put this clip where its frames start
     }
     const d = seg.duration - p.trimStart - p.trimEnd;
     p.startFrame = frame;
-    p.frames = Math.max(1, Math.round(outLength(d, trimRanges(f.slow, p.trimStart, d), speed) * fps));
+    exact += outLength(d, trimRanges(f.slow, p.trimStart, d), speed);
+    p.frames = Math.max(1, Math.round(exact * fps) - frame);
     frame += p.frames;
   }
   for (const p of plan) {
@@ -412,5 +514,9 @@ export function planSync(segments, beats, { music, fps, speed = 0.25, startAt = 
     p.trimEnd = +Math.max(0, p.trimEnd).toFixed(4);
   }
   const synced = plan.filter((p) => p.synced);
-  return { offset: +offset.toFixed(3), segments: plan, synced: synced.length, drops: synced.filter((p) => p.synced.kind === 'drop').length };
+  return {
+    offset: +offset.toFixed(3), segments: plan, synced: synced.length,
+    drops: synced.filter((p) => p.synced.kind === 'drop').length,
+    cuts: cuts.total, cutsOnBeat: cuts.onBeat,
+  };
 }

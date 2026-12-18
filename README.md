@@ -389,17 +389,25 @@ the first time a song is used; after that it comes from that file.
 0:12, 0:50, 1:40`. If a drop sits a beat early or late to your ear, edit `drops` in the song's
 `.beats.json`: it is only rewritten if the song file changes (or `beats --force`).
 
-**How kills get onto beats.** Drops come first:
+**How kills get onto beats.** Drops come first, then phrases, then cuts:
 
 1. **Where the song starts.** Every bar of the song is tried as the starting point (it plays from
    there as the first clip starts). The one chosen puts the song's drops on the best kills in
-   reach: a drop goes to a high-scoring clip if the timeline can get its kill there.
+   reach: a drop goes to a high-scoring clip if the timeline can get its kill there. Starting on a
+   phrase start is preferred when it costs nothing.
 2. **Drops on kills.** To get a kill onto a drop, dead time comes off the clips before it (as many
    as it takes), so the kill hits exactly on the drop.
-3. **Beat hits now and then.** Between drops, when at least `minGapSeconds` (10) of video have
-   passed since the last kill on a beat, one of the next clip's kills goes onto a nearby beat: a
-   lift or the start of a bar if one is in reach, else an accent, else any beat. These never knock
-   a drop off its kill.
+3. **Kills on phrase starts.** Songs are built in phrases of 4 or 8 bars, and a phrase start is
+   where the music resets. Between drops, a kill goes onto each phrase start (every `phraseBars`
+   bars, 4) that one is in reach of; a phrase that no kill can reach is skipped. Phrases are
+   counted from the song's first drop, since a drop starts a phrase in the song itself (or, with
+   no drops, from where the music starts). At most one kill per phrase, and never at the cost of a
+   drop.
+4. **Cuts on the beat.** Then every cut between clips (and the reel's end) is moved onto a beat
+   (`cutOn`). Between two synced kills the amount trimmed is already fixed, so this only spreads
+   it differently over the clip ends in between: the synced kills stay exactly where they are.
+   After the last one, a cut moves back at most one beat (about 0.4 s at 154 BPM). A cut stays
+   where it is only when reaching a beat would take a kill off its phrase.
 
 **Which kills can land on a beat.** Only a clip's first kill, its last kill, or an HE grenade kill;
 the kills in the middle of a multi-kill play out as they happened. When more than one could land,
@@ -417,7 +425,7 @@ Kills are only moved by trimming dead time:
 
 At most `maxTrimSeconds` (2 s) comes off either end of a clip. Nothing is sped up or slowed down
 for the music, nothing between kills is cut, a camera lead-in or pull-out is never trimmed, and if
-no beat is in reach the clip stays as it was. The song fades out at the end, and the game sound
+nothing is in reach the clip stays as it was. The song fades out at the end, and the game sound
 stays under it, quieter. Picture and sound are put together frame-exact, so a kill on a beat is
 within a few milliseconds of it in the finished video.
 
@@ -425,7 +433,8 @@ The log says which kills landed where:
 
 ```
 video: part 3/12 (6.2s, kill on the drop at 11.85s)
-music: eotn.mp3 (154 BPM, from 1.1s): 7 of 12 kills on the beat, 2 of 2 drop(s) on a kill
+video: part 4/12 (7.0s, kill on the phrase start at 18.09s)
+music: eotn.mp3 (154 BPM, from 1.1s): 5 of 12 kills on the beat, 2 of 2 drop(s) on a kill, 9 of 12 cuts on the beat
 ```
 
 Settings, under `music`:
@@ -441,23 +450,24 @@ Settings, under `music`:
   "startOnDownbeat": true,
   "fadeOutSeconds": 2.5,
   "sync": true,
-  "minGapSeconds": 10,
+  "phraseBars": 4,
+  "cutOn": "beat",
   "minScore": 0,
   "minLeadSeconds": 1.5,
   "minTailSeconds": 1.0,
   "maxTrimSeconds": 2.0,
-  "onlyStrongBeats": false,
   "dropsFirst": true,
   "dropFlash": true,
   "beatFlash": 0.35
 }
 ```
 
-- More kills on the beat: lower `minGapSeconds`. Fewer: raise it.
-- `offsetSeconds` skips the song's intro; `minScore` keeps beat hits for the bigger clips.
-- `onlyStrongBeats: true` leaves out plain beats, so hits only land on bars, accents and drops.
+- Fewer kills on the beat: `phraseBars: 8` (every 8 bars). `phraseBars: 0` leaves only the drops.
+- `cutOn`: `"beat"`, `"bar"` (fewer cuts land, since a bar is 4 beats away), or `false` to leave
+  the cuts where they fall.
+- `offsetSeconds` skips the song's intro; `minScore` keeps phrase hits for the bigger clips.
 - `python`: the Python to run (`python` on Windows, `python3` elsewhere, or a full path).
-- `sync: false` keeps the music but doesn't move any kill.
+- `sync: false` keeps the music but doesn't move any kill or cut.
 - `dropsFirst: false` starts the song on its first bar after `offsetSeconds` and doesn't plan
   around drops (they still count as the best beats to land on).
 - `dropFlash: false` turns off the drop flash; `beatFlash` sets how strong the beat flash is (0 to 1;

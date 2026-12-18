@@ -8,10 +8,11 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { loadConfig } from '../src/config.js';
 import { buildVideo, masterFilter } from '../src/record/reel.js';
-import { DEFAULT_MUSIC, beatTargets, findSong, flashFilters, outBetween, planSync, songBeats, songOffset, syncInfo } from '../src/music.js';
+import { DEFAULT_MUSIC, beatTargets, findSong, flashFilters, outBetween, phraseStarts, planSync, songBeats, songOffset, syncInfo } from '../src/music.js';
 
 const FPS = 30;
 // a song at 120 BPM: beats every 0.5 s from 0.25 s, a bar every 2 s, a drop at 30.25 s
+// (so 4-bar phrases start at 6.25, 14.25, 22.25, 30.25, ...)
 function beats({ duration = 120 } = {}) {
   const b = [];
   for (let t = 0.25; t < duration; t += 0.5) b.push(+t.toFixed(3));
@@ -23,57 +24,108 @@ function beats({ duration = 120 } = {}) {
 const seg = (o = {}) => ({ duration: 8, slow: [], kills: [5], keyKill: 5, score: 10, ...o });
 const music = (o = {}) => ({ ...DEFAULT_MUSIC, startOnDownbeat: false, ...o });
 const isBeat = (t, b, offset) => b.beats.some((x) => Math.abs(x - offset - t) < 1 / FPS);
+const isPhrase = (songTime) => songTime >= 6.25 - 1e-6 && Math.abs(((songTime - 6.25) / 8) - Math.round((songTime - 6.25) / 8)) < 1e-6;
+/** Where each cut between clips falls in the reel (from the frame counts). */
+const cutTimes = (plan, startAt = 0) => {
+  let t = startAt;
+  return plan.segments.map((s) => (t += s.frames / FPS));
+};
 
-test('a kill is moved onto a beat by trimming the start of its clip', () => {
+test('a kill is moved onto a phrase start by trimming the start of its clip', () => {
   const b = beats();
-  const plan = planSync([seg()], b, { music: music(), fps: FPS });
+  const plan = planSync([seg({ duration: 9, kills: [7], keyKill: 7 })], b, { music: music(), fps: FPS });
   const [s] = plan.segments;
-  assert.ok(s.synced, 'synced');
-  assert.equal(s.synced.kind, 'downbeat', 'a bar is worth trimming a little more for');
-  assert.ok(Math.abs(5 - s.trimStart - (s.synced.beat - plan.offset)) < 1e-6, 'the kill is on the beat');
-  assert.ok(s.trimStart > 0 && s.trimStart <= 5 - DEFAULT_MUSIC.minLeadSeconds, `trims ${s.trimStart}s, keeping the lead-up`);
-  assert.equal(s.trimEnd, 0);
-  assert.equal(s.frames, Math.round((8 - s.trimStart) * FPS));
+  assert.equal(s.synced?.kind, 'phrase');
+  assert.equal(s.synced.beat, 6.25, 'the phrase start in reach');
+  assert.ok(Math.abs(7 - s.trimStart - 6.25) < 1e-6, 'the kill is on it');
+  assert.ok(s.trimStart <= 7 - DEFAULT_MUSIC.minLeadSeconds, 'keeping the lead-up');
+  assert.equal(s.trimEnd, 0, 'the end (8.25 s) is on a beat already');
+  assert.equal(s.frames, Math.round((9 - s.trimStart) * FPS));
 });
 
-test('only now and then: synced kills are at least minGapSeconds apart', () => {
+test('phrase starts are every phraseBars bars, counted from the given time', () => {
+  const b = beats();
+  assert.deepEqual(phraseStarts(b, 30.25, 4).slice(0, 3), [6.25, 14.25, 22.25]);
+  assert.deepEqual(phraseStarts(b, 30.25, 8).slice(0, 3), [14.25, 30.25, 46.25]);
+  assert.deepEqual(phraseStarts(b, 2.3, 4).slice(0, 2), [2.25, 10.25], 'from the nearest bar');
+  assert.deepEqual(phraseStarts(b, 0, 0), [], '0: no phrase hits');
+});
+
+test('kills land on phrase starts, at most one per phrase, skipping the ones out of reach', () => {
   const b = beats();
   const segments = Array.from({ length: 10 }, () => seg({ duration: 6, kills: [4], keyKill: 4 }));
-  const plan = planSync(segments, b, { music: music({ minGapSeconds: 10 }), fps: FPS });
-  const kills = plan.segments.filter((s) => s.synced).map((s) => s.synced.kill);
-  assert.ok(kills.length >= 2 && kills.length < 10, `${kills.length} synced`);
-  for (let i = 1; i < kills.length; i++) assert.ok(kills[i] - kills[i - 1] >= 10 - 1e-9);
-  // and where each one lands, it really is on a beat: count the frames of everything before it
+  const plan = planSync(segments, b, { music: music(), fps: FPS });
+  const hits = plan.segments.filter((s) => s.synced).map((s) => s.synced);
+  assert.ok(hits.length >= 3, `${hits.length} synced`);
+  for (const h of hits) assert.ok(isPhrase(h.beat), `on a phrase start: ${h.beat}`);
+  assert.equal(new Set(hits.map((h) => h.beat)).size, hits.length, 'one kill per phrase');
+  // and where each one lands, it really is there: count the frames of everything before it
   let t = 0;
   for (const [i, s] of plan.segments.entries()) {
-    if (s.synced) assert.ok(isBeat(t + 4 - s.trimStart, b, plan.offset), `clip ${i} kill at ${t + 4 - s.trimStart}`);
+    if (s.synced) assert.ok(Math.abs(t + 4 - s.trimStart - (s.synced.beat - plan.offset)) < 1 / FPS, `clip ${i}`);
     t += s.frames / FPS;
   }
 });
 
+test('every cut lands on a beat, the synced kills stay put, and no clip loses more than its slack', () => {
+  const b = { ...beats(), drops: [30.25], dropStrength: [1] };
+  // uneven lengths, so cuts fall between beats unless they're moved
+  const segments = [6.3, 7.1, 5.9, 8.4, 6.7, 7.6, 5.2, 6.9].map((d, i) => seg({ duration: d, kills: [3.4 + (i % 3) * 0.3], keyKill: 3.4 + (i % 3) * 0.3, score: i === 4 ? 30 : 5 }));
+  const plan = planSync(segments, b, { music: music({ offsetSeconds: 0 }), fps: FPS });
+  assert.equal(plan.cuts, segments.length);
+  // a cut stays off the beat only when reaching one would take a synced kill off its phrase
+  assert.ok(plan.cutsOnBeat >= segments.length - 1, `${plan.cutsOnBeat} of ${plan.cuts}`);
+  for (const [i, t] of cutTimes(plan).entries()) if (plan.segments[i].cutOnBeat) assert.ok(isBeat(t, b, plan.offset), `cut at ${t}`);
+  assert.equal(plan.drops, 1);
+  let t = 0;
+  for (const [i, s] of plan.segments.entries()) {
+    const k = segments[i].keyKill;
+    if (s.synced) assert.ok(Math.abs(t + k - s.trimStart - (s.synced.beat - plan.offset)) < 1 / FPS, `clip ${i} kill`);
+    assert.ok(s.trimStart <= 2 + 1 / FPS && s.trimEnd <= 2 + 1 / FPS);
+    assert.ok(k - s.trimStart >= DEFAULT_MUSIC.minLeadSeconds - 1 / FPS, 'lead-up kept');
+    assert.ok(segments[i].duration - s.trimEnd - k >= DEFAULT_MUSIC.minTailSeconds - 1e-6, 'tail kept');
+    t += s.frames / FPS;
+  }
+});
+
+test('with nothing synced, a cut moves back at most one beat; cutOn bar and false', () => {
+  const b = beats();
+  const segments = [6.3, 7.1, 5.9].map((d) => seg({ duration: d, kills: [2], keyKill: 2 }));
+  const plan = planSync(segments, b, { music: music({ phraseBars: 0 }), fps: FPS });
+  assert.equal(plan.synced, 0);
+  assert.equal(plan.cutsOnBeat, 3);
+  for (const s of plan.segments) assert.ok(s.trimStart + s.trimEnd <= 0.5 + 1e-6, 'at most a beat');
+  const bars = planSync(segments, b, { music: music({ phraseBars: 0, cutOn: 'bar' }), fps: FPS });
+  for (const t of cutTimes(bars).filter((_, i) => bars.segments[i].cutOnBeat)) assert.ok(b.downbeats.some((d) => Math.abs(d - t) < 1 / FPS), `bar cut at ${t}`);
+  const off = planSync(segments, b, { music: music({ phraseBars: 0, cutOn: false }), fps: FPS });
+  assert.deepEqual(off.segments.map((s) => s.trimStart + s.trimEnd), [0, 0, 0]);
+});
+
 test('the clip before gives up some of its tail when a camera lead-in has to stay whole', () => {
   const b = beats();
-  // the first clip ends 3 s after its kill; the second starts with a fly-in
-  const segments = [seg({ duration: 8, kills: [5], keyKill: 5, score: 0 }), seg({ duration: 6, kills: [4], keyKill: 4, protectStart: true })];
+  // the first clip ends 3 s after its kill; the second starts with a fly-in, its kill 1.25 s
+  // after the phrase start at 14.25
+  const segments = [seg({ duration: 12, kills: [9], keyKill: 9, score: 0 }), seg({ duration: 6, kills: [3.5], keyKill: 3.5, protectStart: true })];
   const plan = planSync(segments, b, { music: music({ minScore: 5 }), fps: FPS });
   const [a, c] = plan.segments;
   assert.equal(a.synced, null, 'below minScore');
   assert.equal(c.trimStart, 0, 'the lead-in is untouched');
   assert.ok(c.synced, 'synced from the tail of the clip before');
-  assert.ok(a.trimEnd > 0 && a.trimEnd <= 8 - 5 - DEFAULT_MUSIC.minTailSeconds + 1e-9);
-  assert.ok(isBeat(a.frames / FPS + 4, b, plan.offset));
+  assert.ok(a.trimEnd > 0 && a.trimEnd <= 12 - 9 - DEFAULT_MUSIC.minTailSeconds + 1e-9);
+  assert.ok(Math.abs(a.frames / FPS + 3.5 - 14.25) < 1 / FPS);
 });
 
 test('slow motion before the kill counts at its slowed length, and is never trimmed', () => {
   const b = beats();
-  const slow = [{ start: 4.6, end: 5.3 }];
-  const plan = planSync([seg({ slow })], b, { music: music(), fps: FPS, speed: 0.25 });
+  // the kill at 5.5 s comes out at 5.1 + 0.4 * 4 = 6.7 s: 0.45 s past the phrase start at 6.25
+  const slow = [{ start: 5.1, end: 5.8 }];
+  const plan = planSync([seg({ slow, kills: [5.5], keyKill: 5.5 })], b, { music: music(), fps: FPS, speed: 0.25 });
   const [s] = plan.segments;
   assert.ok(s.synced);
-  assert.ok(s.trimStart <= 3.5);
-  const killAt = outBetween(s.trimStart, 5, slow, 0.25);
-  assert.ok(isBeat(killAt, b, plan.offset), `kill at ${killAt}`);
-  assert.ok(Math.abs(outBetween(0, 5, slow, 0.25) - (4.6 + 0.4 * 4)) < 1e-9);
+  assert.ok(s.trimStart <= 4);
+  const killAt = outBetween(s.trimStart, 5.5, slow, 0.25);
+  assert.ok(Math.abs(killAt - 6.25) < 1 / FPS, `kill at ${killAt}`);
+  assert.ok(Math.abs(outBetween(0, 5.5, slow, 0.25) - (5.1 + 0.4 * 4)) < 1e-9);
 });
 
 test('no music, sync off, or no beat in reach: the clips stay as they are', () => {
@@ -108,7 +160,7 @@ test('to reach a drop, dead time comes off several clips', () => {
   // untrimmed) 9.75 s earlier, more than any one or two clips can give
   const b = { ...beats(), drops: [27.25], dropStrength: [1] };
   const segments = [5, 5, 5, 5, 30].map((score) => seg({ score }));
-  const plan = planSync(segments, b, { music: music({ offsetSeconds: 0, minGapSeconds: 100 }), fps: FPS });
+  const plan = planSync(segments, b, { music: music({ offsetSeconds: 0, phraseBars: 0 }), fps: FPS });
   assert.equal(plan.offset, 0);
   const s = plan.segments[4];
   assert.equal(s.synced?.kind, 'drop');
@@ -119,13 +171,15 @@ test('to reach a drop, dead time comes off several clips', () => {
   for (const x of plan.segments) assert.ok(x.trimStart <= 2 + 1 / FPS && x.trimEnd <= 2 + 1e-6, 'never more than maxTrimSeconds an end');
 });
 
-test('beat hits between drops leave the drops on their kills', () => {
+test('phrase hits between drops leave the drops on their kills', () => {
   const b = { ...beats(), drops: [30.25, 70.25], dropStrength: [0.7, 0.9] };
   const segments = Array.from({ length: 14 }, (_, i) => seg({ duration: 7, kills: [4.5], keyKill: 4.5, score: 5 + ((i * 7) % 11) }));
-  const plan = planSync(segments, b, { music: music({ startOnDownbeat: true, minGapSeconds: 8 }), fps: FPS, startAt: 2.5 });
+  const plan = planSync(segments, b, { music: music({ startOnDownbeat: true }), fps: FPS, startAt: 2.5 });
   const synced = plan.segments.filter((s) => s.synced);
   assert.equal(plan.drops, 2, 'both drops on a kill');
-  assert.ok(synced.length > 2, 'and some beat hits besides');
+  assert.ok(synced.length > 2, 'and some phrase hits besides');
+  for (const s of synced) assert.ok(isPhrase(s.synced.beat), `${s.synced.kind} at ${s.synced.beat} is a phrase start`);
+  assert.ok(plan.cutsOnBeat >= plan.cuts - 2, `${plan.cutsOnBeat} of ${plan.cuts} cuts on the beat`);
   for (const s of synced) {
     const at = s.startFrame / FPS + 4.5 - s.trimStart;
     assert.ok(Math.abs(at - (s.synced.beat - plan.offset)) <= 0.5 / FPS + 1e-3, `${s.synced.kind} at ${at}`);
@@ -160,12 +214,12 @@ test('only the first kill, the last kill or an HE kill may land; the key kill is
 
 test('a middle kill never lands on a beat, unless it is an HE kill', () => {
   // the only beat in reach is 0.25 s before the middle kill
-  const b = { duration: 60, tempo: 120, beats: [3.15], strength: [0.5], downbeats: [], accents: [], drops: [] };
+  const b = { duration: 60, tempo: 120, beats: [3.15], strength: [0.5], downbeats: [3.15], accents: [], drops: [] };
   const base = { duration: 9, slow: [], kills: [2, 3.4, 6.5], keyKill: 6.5, score: 10 };
-  const plain = planSync([{ ...base, syncKills: [2, 6.5] }], b, { music: music(), fps: FPS });
+  const plain = planSync([{ ...base, syncKills: [2, 6.5] }], b, { music: music({ phraseBars: 1 }), fps: FPS });
   assert.equal(plain.segments[0].synced, null);
   assert.equal(plain.segments[0].trimStart, 0);
-  const he = planSync([{ ...base, syncKills: [2, 3.4, 6.5] }], b, { music: music(), fps: FPS });
+  const he = planSync([{ ...base, syncKills: [2, 3.4, 6.5] }], b, { music: music({ phraseBars: 1 }), fps: FPS });
   const [s] = he.segments;
   assert.equal(s.synced?.at, 3.4);
   assert.ok(Math.abs(3.4 - s.trimStart - 3.15) < 1 / FPS, `trims ${s.trimStart}s`);
@@ -205,7 +259,7 @@ test('in the finished video, the synced kills land on the beat', { timeout: 120_
     const out = path.join(tmp, 'out.mp4');
     const result = await buildVideo({
       title: null, segments, workDir: path.join(tmp, 'work'), out, reel, effects,
-      music: { song, beats: b, settings: { ...DEFAULT_MUSIC, minGapSeconds: 6 } }, log: () => {},
+      music: { song, beats: b, settings: { ...DEFAULT_MUSIC, phraseBars: 1 } }, log: () => {},
     });
     assert.ok(result.music.synced >= 2, `${result.music.synced} synced`);
 
