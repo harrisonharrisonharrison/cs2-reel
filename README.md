@@ -116,6 +116,7 @@ node src/cli.js render <match id>             # record, then build data/matches/
 node src/cli.js record <match id>             # only record: data/matches/<id>/recording/clip_NN.mp4
 node src/cli.js reel <match id>               # only (re)build the reel from the recording
 node src/cli.js render match.clips.json       # a demo you parsed yourself
+node src/cli.js render <id> <id> <id>         # several matches, one after the other
 node src/cli.js watch --render                # fetch AND render every new match (or "autoRender": true)
 ```
 
@@ -130,8 +131,18 @@ What happens:
    clip is close), records, pauses. Each HLAE take is copied out as `clip_NN.mp4` + `clip_NN.wav`.
 4. `reel` normalises every clip to one size and frame rate, adds a title card and a short label
    (`Round 7 · 3K · HS`) and fades, and joins it all into `reel.mp4`.
+5. CS2 is quit once the match is recorded (`record.quitAfterMatch`), even if recording failed, so
+   each demo is recorded in a fresh game. cs2-reel waits until `cs2.exe` has actually exited; a
+   game still closing after `record.quitTimeoutSeconds` (60) is closed by force.
 
-If CS2 is already open with the agent connected, `record` uses it instead of starting another.
+**Several matches.** `record` and `render` take any number of match ids (or clips.json files) and
+go through them one after the other: start the game, record, quit, and with `render` build that
+match's reel before starting the game for the next one. A match that fails doesn't stop the rest;
+the end says which failed. With `"quitAfterMatch": false` the game stays open between matches
+instead, and `poll`/`watch --render` follow the same setting.
+
+If CS2 is already open with the agent connected, `record` uses it instead of starting another
+(and quits it at the end, unless `quitAfterMatch` is off).
 Run `node src/cli.js hlae-command` to print the launch command and start it yourself.
 
 **How long it takes.** `record` says how much game time it's about to record, then after each clip

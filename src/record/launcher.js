@@ -1,7 +1,7 @@
 // Starting CS2 under HLAE with the cs2-reel agent loaded, and putting demos where CS2 can play them.
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const AGENT_TEMPLATE = fileURLToPath(new URL('../../hlae/cs2reel-agent.js', import.meta.url));
@@ -74,6 +74,34 @@ export function checkInstall(record) {
   if (!fs.existsSync(record.hlaePath)) problems.push(`HLAE not found at ${record.hlaePath} (set record.hlaePath).`);
   if (!fs.existsSync(cs2Paths(record.cs2Path).exe)) problems.push(`cs2.exe not found under ${record.cs2Path} (set record.cs2Path).`);
   return problems;
+}
+
+/** Whether cs2.exe is running (Windows; elsewhere there's no game to check, so false). */
+export function cs2Running() {
+  if (process.platform !== 'win32') return false;
+  const r = spawnSync('tasklist', ['/FI', 'IMAGENAME eq cs2.exe', '/FO', 'CSV', '/NH'], { encoding: 'utf8', windowsHide: true });
+  return /"cs2\.exe"/i.test(r.stdout ?? '');
+}
+
+/**
+ * Waits until cs2.exe has exited (a game that's quitting takes a few seconds to let go), and
+ * closes it by force if it's still there after timeoutMs.
+ * @returns 'exited' | 'killed' | 'none' (it wasn't running)
+ */
+export async function waitForCs2Exit(timeoutMs, { running = cs2Running, kill = killCs2, intervalMs = 500 } = {}) {
+  if (!running()) return 'none';
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, intervalMs));
+    if (!running()) return 'exited';
+  }
+  kill();
+  for (let i = 0; i < 20 && running(); i++) await new Promise((r) => setTimeout(r, intervalMs));
+  return 'killed';
+}
+
+function killCs2() {
+  if (process.platform === 'win32') spawnSync('taskkill', ['/IM', 'cs2.exe', '/F'], { windowsHide: true });
 }
 
 export function launchGame(record, opts) {

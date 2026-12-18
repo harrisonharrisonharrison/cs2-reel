@@ -51,6 +51,8 @@ const DEFAULTS = {
     fps: 240,
     launchOptions: '-steam -insecure +sv_lan 1 -window -console -novid',
     launchTimeoutSeconds: 240,
+    quitAfterMatch: true, // quit CS2 after each match, so every demo is recorded in a fresh game
+    quitTimeoutSeconds: 60, // a game still closing after this long is closed by force
     prerollSeconds: 2, // demo plays this long before each clip so the camera settles
     maxPlayThroughSeconds: 15, // closer than this, play to the next clip instead of seeking
     ffmpegArgs: '-c:v libx264 -preset fast -crf 16 -pix_fmt yuv420p',

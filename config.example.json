@@ -119,6 +119,7 @@
     "height": 1080,
     "fps": 240,
     "prerollSeconds": 2,
+    "quitAfterMatch": true,
     "ffmpegArgs": "-c:v libx264 -preset fast -crf 16 -pix_fmt yuv420p",
     "gameCommands": [
       "cl_draw_only_deathnotices 1",

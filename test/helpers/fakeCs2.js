@@ -68,6 +68,11 @@ export class FakeCs2 {
       case 'disconnect':
         this.demo = null;
         break;
+      case 'quit':
+        // like the game: gone a moment later, usually before it can answer
+        this.quits = (this.quits ?? 0) + 1;
+        setTimeout(() => this.stop(), 5);
+        break;
       case 'demo_pause':
         this.paused = true;
         break;
@@ -197,6 +202,8 @@ export class FakeCs2 {
 
   /** "Launches" the game: loads the agent like +mirv_script_load, then +playdemo. */
   start({ agentPath, demoArg }) {
+    this.starts = (this.starts ?? 0) + 1;
+    this.running = true;
     const context = vm.createContext({ mirv: this.mirv(), globalThis: undefined, console });
     context.globalThis = context;
     vm.runInContext(fs.readFileSync(agentPath, 'utf8'), context);
@@ -221,5 +228,10 @@ export class FakeCs2 {
   stop() {
     clearInterval(this.timer);
     for (const s of this.sockets) s.close();
+    // a fresh game next time: no demo loaded, and none of the old agent's handlers
+    this.running = false;
+    this.demo = null;
+    this.sockets = [];
+    for (const k of Object.keys(this.events)) this.events[k] = new EventSource();
   }
 }

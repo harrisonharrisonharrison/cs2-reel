@@ -7,9 +7,9 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { loadConfig } from '../src/config.js';
 import { HlaeLink } from '../src/record/hlaeLink.js';
-import { formatDuration, recordMatch } from '../src/record/recorder.js';
+import { formatDuration, quitGame, recordMatch } from '../src/record/recorder.js';
 import { buildReel, clipLabel } from '../src/record/reel.js';
-import { hlaeArgs } from '../src/record/launcher.js';
+import { hlaeArgs, waitForCs2Exit } from '../src/record/launcher.js';
 import { FakeCs2 } from './helpers/fakeCs2.js';
 
 const ME = '76561197964020430';
@@ -62,7 +62,8 @@ test('records every clip on its ticks, then builds the reel', { timeout: 120_000
     assert.ok(lines.includes(`recording 3 clips, ${formatDuration(footage)} of game time`));
     assert.match(lines.find((l) => l.startsWith('clip 1/3') && l.includes('done in')), /done in \d+s · \d+s so far · about \d+s left$/);
     assert.match(lines.find((l) => l.startsWith('clip 3/3') && l.includes('done in')), /so far$/, 'nothing left after the last clip');
-    assert.match(lines.at(-1), /^recorded 3 clips \(17s of game time\) in \d+s → /);
+    assert.match(lines.find((l) => l.startsWith('recorded ')), /^recorded 3 clips \(17s of game time\) in \d+s → /);
+    assert.equal(lines.at(-1), 'quitting CS2…', 'and then the game is quit');
 
     assert.equal(manifest.clips.length, 3);
     for (const [i, rec] of manifest.clips.entries()) {
@@ -83,7 +84,8 @@ test('records every clip on its ticks, then builds the reel', { timeout: 120_000
     assert.ok(!fs.existsSync(path.join(outDir, 'takes')), 'take folders are cleaned up');
     assert.deepEqual(game.playedDemos, [path.join(stagedDir, 'cs2reel_123.dem')], 'played the staged copy');
     assert.deepEqual(fs.readdirSync(stagedDir), [], 'staged copy and old leftovers deleted');
-    assert.ok(game.commands.includes('disconnect'), 'left the demo before deleting it');
+    assert.equal(game.quits, 1, 'quit the game after the match (so it let go of the demo)');
+    assert.ok(!game.running);
     assert.ok(fs.existsSync(demo), 'the original demo is untouched');
 
     const reelFile = path.join(tmp, 'reel.mp4');
@@ -217,6 +219,61 @@ test('camera moves: the agent flies the shots and hands over to first person at 
     await link.close();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('several matches in a row: the game quits after each and starts fresh for the next', { timeout: 90_000 }, async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cs2reel-multi-'));
+  const cs2Path = path.join(tmp, 'cs2');
+  const cfg = loadConfig(path.join(tmp, 'none.json'));
+  cfg.dataDir = path.join(tmp, 'data');
+  cfg.record = { ...cfg.record, cs2Path, port: 0, launchTimeoutSeconds: 20 };
+  const game = new FakeCs2({ csgoDir: path.join(cs2Path, 'game', 'csgo'), players: [{ index: 7, steamId: ME }] });
+  const link = await new HlaeLink({ port: 0 }).listen();
+  const match = (id) => {
+    const demo = path.join(tmp, `${id}.dem`);
+    fs.writeFileSync(demo, 'not really a demo');
+    return { ...plan(demo), matchId: id, clips: [plan(demo).clips[0]] };
+  };
+  const waits = [];
+  const run = (id) => recordMatch(match(id), {
+    cfg, outDir: path.join(tmp, id), link, launch: (o) => game.start(o), log: () => {},
+    waitForExit: async () => (waits.push(id), 'exited'),
+  });
+  try {
+    const a = await run('A');
+    assert.equal(game.quits, 1);
+    assert.ok(!link.connected && !game.running, 'the game is gone after the first match');
+    const b = await run('B');
+    assert.equal(game.starts, 2, 'started again for the second match');
+    assert.equal(game.quits, 2);
+    assert.deepEqual(waits, ['A', 'B'], 'waited for the game to exit each time');
+    assert.deepEqual(game.playedDemos.map((d) => path.basename(d)), ['cs2reel_A.dem', 'cs2reel_B.dem']);
+    for (const [id, m] of [['A', a], ['B', b]]) assert.ok(fs.existsSync(path.join(tmp, id, m.clips[0].video)));
+
+    // quitAfterMatch off: one game for both
+    cfg.record.quitAfterMatch = false;
+    await run('C');
+    await run('D');
+    assert.equal(game.starts, 3);
+    assert.equal(game.quits, 2);
+    assert.ok(link.connected);
+  } finally {
+    game.stop();
+    await link.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('a game that hangs on quit is closed by force', async () => {
+  let alive = 5;
+  const killed = [];
+  assert.equal(await waitForCs2Exit(1000, { running: () => alive-- > 0, intervalMs: 1 }), 'exited');
+  assert.equal(await waitForCs2Exit(30, { running: () => killed.length === 0, kill: () => killed.push(1), intervalMs: 5 }), 'killed');
+  assert.equal(await waitForCs2Exit(30, { running: () => false }), 'none');
+  const lines = [];
+  const link = { connected: false };
+  await quitGame(link, { quitTimeoutSeconds: 1 }, { log: (l) => lines.push(l), waitForExit: async () => 'killed' });
+  assert.match(lines.join('\n'), /closed by force/);
 });
 
 test('durations read like 1m15s', () => {

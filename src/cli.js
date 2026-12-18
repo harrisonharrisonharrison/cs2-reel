@@ -11,7 +11,7 @@ import { processShareCode } from './pipeline.js';
 import { analyseDemo, listPlayers, readDemo } from './parse.js';
 import { isSkipped, matchPaths, readPlan, recordTarget, reelTarget, renderTarget, setSkip } from './record/render.js';
 import { buildFragMovie } from './fragmovie.js';
-import { beatsFile, findSong, songBeats, songsIn } from './music.js';
+import { beatsFile, findSong, resolveMusic, songBeats, songsIn } from './music.js';
 import { LOOKS, cubeFor, previewLook, resolveLook } from './record/look.js';
 import { run } from './record/reel.js';
 import { cameraTag, checkCameraChoices, planCameras } from './record/camera.js';
@@ -30,9 +30,10 @@ const HELP = `cs2-reel: fetch your CS2 demos and work out which moments to clip
   poll                        process every match newer than the last one seen, then exit
   watch   [--interval SEC]    run poll repeatedly
 
-  record  <match id | x.clips.json>   play the demo in CS2 via HLAE and record each clip (Windows)
+  record  <match id | x.clips.json> [more…]   play each demo in CS2 via HLAE and record its clips
+          (Windows); the game is quit after each match and started fresh for the next
   reel    <match id | x.clips.json>   join the recorded clips into reel.mp4 (needs ffmpeg)
-  render  <match id | x.clips.json>   record, then reel
+  render  <match id | x.clips.json> [more…]   record, then reel, match by match
           --best: only the highlight clips (reel-best.mp4 for reel and render)
           --music NAME: a song under the reel, with kills on the beat now and then; NAME is a
           file, or a file name (or its start) in the music folder; "none" for no music
@@ -189,7 +190,8 @@ async function main() {
     }
 
     case 'record':
-      await recordTarget(need(arg, 'record <match id | clips.json>'), cfg, { onlyHighlights: values.best });
+      need(arg, 'record <match id | clips.json> [more…]');
+      await eachMatch([arg, ...moreArgs], cfg, (target, link) => recordTarget(target, cfg, { onlyHighlights: values.best, link }));
       return;
 
     case 'reel':
@@ -271,8 +273,13 @@ async function main() {
     }
 
     case 'render': {
-      const { file } = await renderTarget(need(arg, 'render <match id | clips.json>'), cfg, { onlyHighlights: values.best, music: values.music });
-      console.log(`done: ${file}`);
+      need(arg, 'render <match id | clips.json> [more…]');
+      // the song first: a missing song or a beat-detection problem shows before any recording
+      const music = resolveMusic(values.music, cfg);
+      await eachMatch([arg, ...moreArgs], cfg, async (target, link) => {
+        const { file } = await renderTarget(target, cfg, { onlyHighlights: values.best, music, link });
+        console.log(`done: ${file}`);
+      });
       return;
     }
 
@@ -340,6 +347,33 @@ async function main() {
       console.log(HELP);
       process.exitCode = 1;
   }
+}
+
+/**
+ * Runs `fn` for each match in turn, with one connection to the game for all of them (with
+ * record.quitAfterMatch the game is quit after each and started again for the next). A match that
+ * fails doesn't stop the others; the summary at the end says which failed.
+ */
+async function eachMatch(targets, cfg, fn) {
+  const link = await new HlaeLink({ port: cfg.record.port }).listen();
+  const failed = [];
+  try {
+    for (const [n, target] of targets.entries()) {
+      if (targets.length > 1) console.log(`\n=== match ${n + 1}/${targets.length}: ${target} ===`);
+      try {
+        await fn(target, link);
+      } catch (err) {
+        failed.push(target);
+        console.error(`error (${target}): ${err.message}`);
+      }
+    }
+  } finally {
+    await link.close();
+  }
+  if (targets.length > 1) {
+    console.log(`\n${targets.length - failed.length} of ${targets.length} matches done${failed.length ? `; failed: ${failed.join(', ')}` : ''}`);
+  }
+  if (failed.length) process.exitCode = 1;
 }
 
 function need(arg, usage) {

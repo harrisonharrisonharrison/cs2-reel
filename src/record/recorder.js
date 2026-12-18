@@ -3,13 +3,29 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { HlaeLink } from './hlaeLink.js';
-import { cs2Paths, launchGame, playdemoCommand, stageDemo, writeAgent } from './launcher.js';
+import { cs2Paths, launchGame, playdemoCommand, stageDemo, waitForCs2Exit, writeAgent } from './launcher.js';
 import { removeWithRetry, sweepStagedDemos } from '../cleanup.js';
 import { checkCameraChoices, planCameras } from './camera.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const fwd = (p) => p.replaceAll('\\', '/');
 const VIDEO_RE = /^video\.(mp4|mov|avi|mkv)$/i;
+
+/**
+ * Quits CS2 and waits until it's gone, so the next match starts in a fresh game. A game that hangs
+ * on the way out is closed by force after record.quitTimeoutSeconds.
+ */
+export async function quitGame(link, record, { log = console.log, waitForExit = waitForCs2Exit } = {}) {
+  const timeoutMs = (record.quitTimeoutSeconds ?? 60) * 1000;
+  if (link.connected) {
+    log('quitting CS2…');
+    const gone = link.waitForEvent('disconnected', timeoutMs, 'CS2 did not close in time.').catch(() => {});
+    await link.exec('quit').catch(() => {}); // the game may go before it answers
+    await gone;
+  }
+  const how = await waitForExit(timeoutMs);
+  if (how === 'killed') log(`CS2 didn't close within ${record.quitTimeoutSeconds ?? 60}s, so it was closed by force`);
+}
 
 /** 75 → "1m15s", 3725 → "1h02m05s", 9.4 → "9s" */
 export function formatDuration(seconds) {
@@ -88,7 +104,7 @@ export function setupCommands(record, takesDir) {
  * @param opts.launch starts the game (tests replace it)
  * @param opts.cameras Map of clip index → camera plan (tests pass one; otherwise planned from the demo)
  */
-export async function recordMatch(plan, { cfg, outDir, link, launch, stage = stageDemo, log = console.log, cameras }) {
+export async function recordMatch(plan, { cfg, outDir, link, launch, stage = stageDemo, log = console.log, cameras, waitForExit = waitForCs2Exit }) {
   const record = cfg.record;
   const tickRate = plan.tickRate ?? 64;
   const startedAt = Date.now();
@@ -246,6 +262,7 @@ export async function recordMatch(plan, { cfg, outDir, link, launch, stage = sta
     if (cameras.size && link.connected) await link.request('camera', { program: null }).catch(() => {});
     await link.lock(null).catch(() => {});
     if (!record.keepTakes) await removeWithRetry(takesDir, { attempts: 5 });
+    if (record.quitAfterMatch) await quitGame(link, record, { log, waitForExit });
     if (cfg.cleanup?.deleteStagedDemo) {
       // CS2 keeps the demo file open while it's loaded; leave the demo first.
       if (link.connected) await link.exec('disconnect').catch(() => {});
