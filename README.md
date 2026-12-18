@@ -320,7 +320,9 @@ And during or after the clip:
   on that spot: once a player is dead, a demo's position for them can follow their spectator
   camera around the map. It is skipped when those positions disagree with the distance in the kill
   event, and for bot victims (bots all share one ID in a demo, so their positions can't be told
-  apart). The pull-out likewise stops if you die.
+  apart). When it's skipped, `highlights` says why under the clip (`[cam: no bulletCam]`, then e.g.
+  `no bulletCam: the victim is a bot …`), and so does the recording log. The pull-out likewise
+  stops if you die.
 - **Pull-out:** after the last kill of a big highlight (score 15 or more), the camera leaves your
   eyes and rises for a second before the next clip.
 

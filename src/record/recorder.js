@@ -112,6 +112,7 @@ export async function recordMatch(plan, { cfg, outDir, link, launch, stage = sta
       if (planned) log(`camera moves planned for ${planned} clip(s)`);
       for (const [index, c] of cameras) {
         if (c.missing?.length) log(`clip #${index}: ${c.missing.join(', ')} from clips.json didn't fit this moment (see "highlights")`);
+        for (const note of c.notes ?? []) log(`clip #${index}: no ${note}`);
       }
     } catch (err) {
       log(`camera moves skipped: ${err.message}`);

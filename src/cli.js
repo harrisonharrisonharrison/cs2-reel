@@ -368,6 +368,7 @@ function printHighlights(plan, { all, minScore, cameras = new Map(), cameraNote 
     console.log(`${mark} ${String(c.score).padStart(3)}  clip ${c.index}, round ${c.round}  ${c.tags.join(' ')}${cam ? `  ${cam}` : ''}${skip}`);
     const why = c.reasons.map((r) => `${r.points > 0 ? '+' : ''}${r.points} ${r.why}`).join(', ');
     console.log(`        ${why}${c.highlightReason ? `  (in: ${c.highlightReason})` : ''}`);
+    if (!cameraNote && !isSkipped(c)) for (const note of cameras.get(c.index)?.notes ?? []) console.log(`        no ${note}`);
   }
   if (!all && ranked.length > shown.length) {
     const next = ranked.find((c) => !c.highlight);

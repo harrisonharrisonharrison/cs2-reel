@@ -342,16 +342,20 @@ export function bulletCam(track, victim, K, cam, tickRate, { expectedDistance = 
   // are already dead, and from then on their position can be their spectator camera's)
   const Kv = victim.lastAlive(K, 16);
   const Ks = track.lastAlive(K, 16);
-  if (Kv === null || Ks === null) return null;
+  if (Kv === null) return { skip: "the demo has the victim dead (or nowhere) for the 16 ticks before the kill" };
+  if (Ks === null) return { skip: 'the demo has you dead (or nowhere) for the 16 ticks before the kill' };
   const from = track.eye(Ks);
   const head = victim.eye(Kv);
   const body = victim.origin(Kv);
-  if (!from || !head || !body) return null;
+  if (!from || !head || !body) return { skip: 'positions missing at the kill' };
   const line = sub(head, from);
   const dist = len(line);
-  if (dist < bc.minDistance) return null;
+  const m = (u) => `${(u * 0.0254).toFixed(1)} m`;
+  if (dist < bc.minDistance) return { skip: `the shot is too short (${m(dist)}, camera.bulletCam.minDistance is ${m(bc.minDistance)})` };
   // the kill event says how far the shot went: if the positions disagree, don't fly anywhere
-  if (expectedDistance != null && Math.abs(dist - expectedDistance) > Math.max(80, 0.2 * expectedDistance)) return null;
+  if (expectedDistance != null && Math.abs(dist - expectedDistance) > Math.max(80, 0.2 * expectedDistance)) {
+    return { skip: `the demo puts the victim ${m(dist)} away, but the kill says ${m(expectedDistance)}: not trusted` };
+  }
   const dir = mul(line, 1 / dist);
   const stop = add(from, mul(dir, dist - bc.standOff));
   const side = mul({ x: -dir.y, y: dir.x, z: 0 }, 18); // a slight drift while the body falls
@@ -466,13 +470,21 @@ export function planClipCamera(clip, { track, victims, leadIn, cam, tickRate = T
     }
   }
 
+  const notes = [];
   const bk = bullet === 'off' ? null : bulletCamKill(clip, cam, highlights, bullet === 'force');
+  if (bullet === 'force' && !bk) notes.push('bulletCam: no kill to follow (wallbangs are left out)');
   // bots all share steamid 0, so a bot victim's track would be every bot at once: no bullet cam
-  const victimTrack = bk && bk.victimSteamId && bk.victimSteamId !== '0' ? victims.get(bk.victimSteamId) : null;
+  const isBot = bk && (!bk.victimSteamId || bk.victimSteamId === '0');
+  const victimTrack = bk && !isBot ? victims.get(bk.victimSteamId) : null;
+  if (isBot) notes.push('bulletCam: the victim is a bot (bots share one id, so the demo can\'t tell where this one was)');
+  else if (bk && !victimTrack) notes.push('bulletCam: the demo has no positions for the victim');
+  else if (victimTrack?.ambiguous) notes.push('bulletCam: the demo has several players under the victim\'s id');
   if (bk && victimTrack && !victimTrack.ambiguous) {
     const expectedDistance = typeof bk.distance === 'number' ? bk.distance / 0.0254 : null; // meters → units
     const shot = bulletCam(track, victimTrack, bk.tick, cam, tickRate, { expectedDistance });
-    if (shot && shot.start >= recordStartTick) {
+    if (shot?.skip) notes.push(`bulletCam: ${shot.skip}`);
+    else if (shot && shot.start < recordStartTick) notes.push('bulletCam: it would start before the clip does');
+    if (shot && !shot.skip && shot.start >= recordStartTick) {
       // starts in your eyes: a short blend from the live view, then off down the line
       shots.push({ move: 'bulletCam', start: shot.start, end: shot.end, blendIn: Math.round((shot.end - shot.start) / 8), blendOut: 0, keys: shot.keys });
       slow.push({ startTick: shot.start, endTick: shot.end });
@@ -492,7 +504,7 @@ export function planClipCamera(clip, { track, victims, leadIn, cam, tickRate = T
     }
   }
 
-  return { recordStartTick, recordEndTick, shots, slow, moves };
+  return { recordStartTick, recordEndTick, shots, slow, moves, notes };
 }
 
 /** Reads the tracks a match's camera moves need, in one pass over the demo. */
@@ -583,7 +595,7 @@ export function planCameras(plan, { camera, highlights, roundEvents }, { tracks 
       result.missing = [];
     }
     if (result.moves.some((m) => LEAD_INS[m])) roundsWithLeadIn.add(clip.round);
-    if (result.shots.length || result.missing.length) out.set(clip.index, result);
+    if (result.shots.length || result.missing.length || result.notes?.length) out.set(clip.index, result);
   }
   return out;
 }
@@ -599,6 +611,7 @@ export function cameraTag(clip, planned) {
   const parts = [];
   if (planned.moves.length) parts.push(planned.moves.join(', '));
   if (planned.missing?.length) parts.push(`${planned.missing.join(', ')} ${planned.missing.length > 1 ? "don't" : "doesn't"} fit`);
+  else if (planned.notes?.some((n) => n.startsWith('bulletCam:'))) parts.push('no bulletCam');
   if (!parts.length) return '';
   return `[cam: ${parts.join('; ')}${planned.source === 'clips.json' ? ' (clips.json)' : ''}]`;
 }

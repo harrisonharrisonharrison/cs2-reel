@@ -204,14 +204,26 @@ test('bullet cam: pinned to where the victim died, even when the demo moves them
   assert.ok(Math.abs(yaw) < 20 && pitch > -5, `looking at the body: yaw ${yaw}, pitch ${pitch} from ${[x, y, z]}`);
 });
 
-test('bullet cam: skipped when the positions disagree with the kill event, or the victim is a bot', () => {
+test('bullet cam: skipped when the positions disagree with the kill event, or the victim is a bot, and says why', () => {
   const opts = { camera: cam({ leadInMoves: [] }), roundEvents };
-  const far = { weapon: 'awp', noscope: true, headshot: false, distance: 40 }; // 40 m = 1575 units, not 600
-  assert.equal(planCameras(plan([clip(1, 1, 640, { kill: far })]), opts, { tracks: tracks() }).size, 0);
+  const why = (clips, t = tracks()) => {
+    const c = planCameras(plan(clips), opts, { tracks: t }).get(1);
+    assert.deepEqual(c.moves, [], 'no bullet cam');
+    assert.equal(cameraTag(clips[0], c), '[cam: no bulletCam]');
+    return c.notes.join(' / ');
+  };
+  const noscope = { weapon: 'awp', noscope: true, headshot: false, distance: 599 * 0.0254 };
+  const far = { ...noscope, distance: 40 }; // 40 m = 1575 units, not 600
+  assert.match(why([clip(1, 1, 640, { kill: far })]), /victim 15\.2 m away, but the kill says 40\.0 m/);
   const t = tracks();
   t.get(VICTIM).ambiguous = true;
-  const noscope = { weapon: 'awp', noscope: true, headshot: false, distance: 599 * 0.0254 };
-  assert.equal(planCameras(plan([clip(1, 1, 640, { kill: noscope })]), opts, { tracks: t }).size, 0);
+  assert.match(why([clip(1, 1, 640, { kill: noscope })], t), /several players under the victim's id/);
+  assert.match(why([clip(1, 1, 640, { kill: { ...noscope, victimSteamId: '0' } })]), /victim is a bot/);
+  assert.match(why([clip(1, 1, 640, { kill: { ...noscope, victimSteamId: '77' } })]), /no positions for the victim/);
+  assert.match(why([clip(1, 1, 640, { kill: { ...noscope, distance: 2 } })], tracks()), /but the kill says 2\.0 m/);
+  const close = tracks();
+  close.set(VICTIM, new Track([...Array(3001).keys()].map((tick) => ({ tick, X: tick + 100, Y: 0, Z: 0, yaw: 180, pitch: 0, duck_amount: 0 }))));
+  assert.match(why([clip(1, 1, 640, { kill: { ...noscope, distance: 100 * 0.0254 } })], close), /too short \(2\.5 m/);
 });
 
 test('pull-out stops where you die', () => {
