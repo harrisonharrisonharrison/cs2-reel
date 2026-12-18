@@ -182,7 +182,9 @@ test('camera moves: the agent flies the shots and hands over to first person at 
     const during = (a, b) => pass.filter((v) => v.tick >= a && v.tick <= b);
     const flyIn = during(1888, 1960);
     assert.ok(flyIn.length > 5 && flyIn.every((v) => v.view), 'the agent sets the view through the fly-in');
-    assert.ok(flyIn.slice(3).every((v) => v.mode === 4), 'free camera during the fly-in');
+    assert.ok(flyIn.every((v) => v.mode === 4), 'free camera from the first recorded frame: it took over during the pre-roll');
+    const prerollView = pass.filter((v) => v.tick < 1888 && v.view);
+    assert.ok(prerollView.length && prerollView.every((v) => v.view.x === 1700), 'holding the first pose before recording starts');
     assert.ok(flyIn[0].view.x > 1650 && flyIn[0].view.z > 150, 'starts wide and high');
     // arriving: the camera is exactly in the eyes, then the game's own first-person view takes over
     for (const v of during(2000, 2040)) {
@@ -201,6 +203,14 @@ test('camera moves: the agent flies the shots and hands over to first person at 
     assert.ok(pull.at(-1).view.z > 130);
     assert.ok(game.views.filter((v) => v.tick >= 8900 && v.tick <= 9300).every((v) => v.view === null), 'the next clip has no camera');
     assert.ok(game.commands.includes('spec_mode 4') && game.commands.includes('spec_mode 2'));
+    // first person is asked for just before the fly-in ends, so it's showing when the clip starts
+    const eyeAt = game.commandTicks[game.commands.findIndex((c, i) => c === 'spec_mode 2' && game.commandTicks[i] > 1888)];
+    assert.ok(eyeAt <= 2000 && eyeAt >= 1990, `first person asked for at tick ${eyeAt}`);
+    // the pull-out closes the clip: its last pose holds until the recording stops, no eye frame
+    const last = rise.at(-1);
+    const stopAt = pass.findIndex((v) => v.tick >= first.endedAtTick); // the frame recording stopped on
+    const tail = pass.slice(pass.findIndex((v) => v.tick >= 2384), stopAt + 1);
+    assert.ok(tail.length && tail.every((v) => v.view && v.view.z === last[3] && v.view.x === last[1]), `held to the end: ${JSON.stringify(tail.map((v) => v.view))}`);
   } finally {
     game.stop();
     await link.close();

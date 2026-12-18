@@ -184,7 +184,12 @@ export async function recordMatch(plan, { cfg, outDir, link, launch, stage = sta
             tickRate,
             freeMode: camera?.freeModeCommand,
             eyeMode: camera?.eyeModeCommand,
-            shots: cam.shots.map(({ start, end, blendIn, blendOut, keys }) => ({ start, end, blendIn, blendOut, keys })),
+            freeLeadTicks: camera?.freeLeadTicks,
+            eyeSwitchTicks: camera?.eyeSwitchTicks,
+            // a shot that opens or closes the recording holds the camera across the cut
+            shots: cam.shots.map(({ start, end, blendIn, blendOut, keys }) => ({
+              start, end, blendIn, blendOut, keys, holdStart: start <= recStart, holdEnd: end >= recEnd,
+            })),
           },
         });
       }

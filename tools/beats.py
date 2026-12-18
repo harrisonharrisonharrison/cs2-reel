@@ -10,7 +10,8 @@ cut kills to, as JSON:
       "strength":  [0.61, 0.22, ...],   how hard each beat hits, 0..1
       "downbeats": [0.42, 2.30, ...],   the first beat of every bar (4/4 assumed)
       "accents":   [...],               the hardest-hitting beats
-      "drops":     [...]                downbeats where the song gets much louder
+      "drops":     [...],               bars where the bass comes in hard (dropStrength: 0..1)
+      "lifts":     [...]                bars where the song steps up, less than a drop
     }
 
 Usage:  python beats.py song.mp3 [--out song.beats.json] [--ffmpeg path/to/ffmpeg]
@@ -21,7 +22,7 @@ import json
 import subprocess
 import sys
 
-VERSION = 1
+VERSION = 2
 SR = 22050
 HOP = 512
 
@@ -62,8 +63,7 @@ def normalise(x):
 
 
 def refine(y, times, before=0.07, after=0.03):
-    """Moves each beat onto its attack, on a 3 ms grid: the beat tracker works in 23 ms frames
-    and its onset peaks trail the attack a little, which shows when a cut lands on the beat."""
+    """Moves each beat onto its attack, on a 3 ms grid (for songs without a steady tempo)."""
     import librosa
     import numpy as np
 
@@ -81,58 +81,130 @@ def refine(y, times, before=0.07, after=0.03):
     return np.array(out)
 
 
+def fit_grid(env, hop_s, period, duration):
+    """The steady beat grid (period, phase) that lines up best with an onset envelope.
+
+    Searches the period within 0.6% of the tracker's and every phase, scoring the envelope's
+    mean at the grid points. Dance, hip-hop and phonk tracks are made on a fixed grid, so one
+    period and phase fit the whole song to a few milliseconds, where a tracker drifts and can
+    settle on the off-beat."""
+    import numpy as np
+
+    best = (-1.0, period, 0.0)
+    for p in np.linspace(period * 0.994, period * 1.006, 241):
+        phases = np.arange(0, p, hop_s)
+        k = np.arange(int(duration / p) + 1)
+        idx = np.rint((phases[:, None] + k[None, :] * p) / hop_s).astype(int)
+        idx = np.where(idx < len(env), idx, len(env) - 1)
+        score = env[idx].mean(axis=1)
+        i = int(np.argmax(score))
+        if score[i] > best[0]:
+            best = (float(score[i]), float(p), float(phases[i]))
+    return best[1], best[2]
+
+
+def zs(x):
+    import numpy as np
+
+    sd = x.std()
+    return (x - x.mean()) / sd if sd > 0 else np.zeros_like(x)
+
+
 def analyse(y):
     import librosa
     import numpy as np
 
-    full = librosa.onset.onset_strength(y=y, sr=SR, hop_length=HOP)
-    # Low-end attacks (kicks, bass) on their own: hi-hats are broadband, so in the full-band
-    # envelope they can outweigh the kick and pull the beat onto the off-beat.
-    mel = librosa.feature.melspectrogram(y=y, sr=SR, hop_length=HOP, n_mels=128, fmax=SR / 2)
+    duration = len(y) / SR
+    # Fine envelopes (6 ms) for placing beats; low end (kicks, bass) on its own, since
+    # hi-hats are broadband and would otherwise pull the beat onto the off-beat.
+    hop_f = 128
+    hop_s = hop_f / SR
+    mel = librosa.feature.melspectrogram(y=y, sr=SR, hop_length=hop_f, n_mels=128, fmax=SR / 2)
     freqs = librosa.mel_frequencies(n_mels=128, fmax=SR / 2)
-    low = librosa.onset.onset_strength(S=librosa.power_to_db(mel[freqs < 200]), sr=SR, hop_length=HOP)
+    db = librosa.power_to_db(mel)
+    full = librosa.onset.onset_strength(S=db, sr=SR, hop_length=hop_f)
+    low = librosa.onset.onset_strength(S=db[freqs < 150], sr=SR, hop_length=hop_f)
     n = min(len(full), len(low))
-    full, low = full[:n], low[:n]
-    env = full / (np.percentile(full, 99) + 1e-9) + low / (np.percentile(low, 99) + 1e-9)
-    tempo, frames = librosa.beat.beat_track(onset_envelope=env, sr=SR, hop_length=HOP, tightness=100)
-    tempo = float(np.atleast_1d(tempo)[0])
-    frames = np.asarray(frames, dtype=int)
-    times = refine(y, librosa.frames_to_time(frames, sr=SR, hop_length=HOP))
-    if len(times) > 1:
-        tempo = 60.0 / float(np.median(np.diff(times)))
-    strength = normalise(at_beats(env, frames))
+    full = full[:n] / (np.percentile(full, 99) + 1e-9)
+    low = low[:n] / (np.percentile(low, 99) + 1e-9)
+    env = low + 0.35 * full
 
-    # Bars: kicks land on the downbeat far more often than anywhere else, so the phase (of 4)
-    # whose beats carry the most low-end attack starts the bars.
-    kick = at_beats(low, frames)
-    rms = librosa.feature.rms(y=y, hop_length=HOP)[0]
-    loud = at_beats(rms, frames, width=4)
-    phase = 0
-    if len(frames) >= 8:
-        phase = int(np.argmax([kick[p::4].mean() + 0.5 * strength[p::4].mean() for p in range(4)]))
-    down_idx = list(range(phase, len(frames), 4))
+    # 1. The tracker's beats give the tempo...
+    _, frames = librosa.beat.beat_track(onset_envelope=env, sr=SR, hop_length=hop_f, tightness=100)
+    tracked = librosa.frames_to_time(np.asarray(frames, dtype=int), sr=SR, hop_length=hop_f)
+    if len(tracked) < 8:
+        sys.exit('beats.py: no steady beat found in this song')
+    period = float(np.median(np.diff(tracked)))
+    # 2. ...then a steady grid, if the song keeps one (most of the tracked beats on it, or on its
+    # off-beats); otherwise the tracked beats themselves.
+    p, phase = fit_grid(env, hop_s, period, duration)
+    grid = np.arange(phase, duration - 0.05, p)
+    off = np.abs(((tracked - phase) / p) % 0.5)
+    on_grid = np.mean(np.minimum(off, 0.5 - off) * p < 0.04)
+    steady = bool(on_grid >= 0.7)
+    times = grid if steady else refine(y, tracked)
+    tempo = 60.0 / (p if steady else float(np.median(np.diff(times))))
 
-    # Accents: the hardest-hitting beats (top 15%, and clearly above the song's typical beat).
-    accents = [i for i in range(len(frames)) if strength[i] >= max(0.6, np.percentile(strength, 85))]
+    beat_idx = np.clip(np.rint(times / hop_s).astype(int), 0, n - 1)
+    strength = normalise(at_beats(env, beat_idx, width=3))
 
-    # Drops: a downbeat after which the next two bars are much louder than the two before.
-    drops = []
+    # Per beat: bass energy over the beat, and the chord (chroma)
+    span = lambda a, b: slice(int(a / hop_s), max(int(a / hop_s) + 1, int(b / hop_s)))
+    bass_band = mel[freqs < 150].sum(axis=0)
+    edges = list(times) + [min(duration, times[-1] + (times[-1] - times[-2]))]
+    bass = np.array([bass_band[span(edges[i], edges[i + 1])].mean() for i in range(len(times))])
+    bass = np.clip(bass / (np.percentile(bass, 90) + 1e-12), 0, 1.5)
+    chroma = librosa.feature.chroma_stft(y=y, sr=SR, hop_length=hop_f)
+    ch = np.array([chroma[:, span(edges[i], edges[i + 1])].mean(axis=1) for i in range(len(times))])
+    ch /= np.linalg.norm(ch, axis=1, keepdims=True) + 1e-9
+    chord_change = np.r_[0, 1 - (ch[1:] * ch[:-1]).sum(axis=1)]
+    rise = np.array([max(0.0, bass[i] - bass[max(0, i - 4):i].mean()) if i else 0.0 for i in range(len(times))])
+
+    # 3. Bars: sections start, the bass comes in and the chords change on the first beat of a bar.
+    phase4 = 0
+    if len(times) >= 16:
+        score = 2 * zs(rise) + zs(chord_change) + 0.5 * zs(strength)
+        phase4 = int(np.argmax([score[q::4].mean() for q in range(4)]))
+    down_idx = list(range(phase4, len(times), 4))
+
+    # 4. Accents: the hardest-hitting beats.
+    accents = [i for i in range(len(times)) if strength[i] >= max(0.6, np.percentile(strength, 85))]
+
+    # 5. Drops and lifts: bars after which the next two bars carry much more bass than the two
+    # before. A drop comes in loud (strength = how big the jump is); a lift is a smaller step up.
+    # in units of the song's loudest two-bar stretches, so busy and sparse mixes compare alike
+    roll = np.convolve(bass, np.ones(8) / 8, mode='valid') if len(bass) >= 8 else bass
+    bass = bass / (np.percentile(roll, 95) + 1e-9)
+    cands = []
     for i in down_idx:
-        before, after = loud[max(0, i - 8):i], loud[i:i + 8]
-        if len(before) >= 4 and len(after) >= 4 and after.mean() > 1.5 * before.mean() + 1e-6:
-            if not drops or times[i] - drops[-1] > 8:
-                drops.append(float(times[i]))
+        before, after = bass[max(0, i - 8):i], bass[i:i + 8]
+        if len(before) < 4 or len(after) < 4:
+            continue
+        jump = after.mean() - before.mean()
+        ratio = after.mean() / (before.mean() + 1e-6)
+        if jump >= 0.2 and ratio >= 1.5:
+            cands.append((i, float(jump), float(after.mean())))
+    picked = []
+    for i, jump, level in sorted(cands, key=lambda c: -c[1]):
+        if all(abs(times[i] - times[j]) > 4 * 4 * p for j, _, _ in picked):  # 4 bars apart
+            picked.append((i, jump, level))
+    picked.sort()
+    drops = [(i, j) for i, j, level in picked if j >= 0.35 and level >= 0.6]
+    lifts = [(i, j) for i, j, level in picked if (i, j) not in drops]
 
     r = lambda x: round(float(x), 3)
     return {
         'version': VERSION,
-        'duration': r(len(y) / SR),
+        'duration': r(duration),
         'tempo': round(tempo, 2),
+        'steady': steady,
         'beats': [r(t) for t in times],
-        'strength': [round(float(s), 3) for s in strength],
+        'strength': [round(float(v), 3) for v in strength],
         'downbeats': [r(times[i]) for i in down_idx],
         'accents': [r(times[i]) for i in accents],
-        'drops': [r(t) for t in drops],
+        'drops': [r(times[i]) for i, _ in drops],
+        'dropStrength': [round(min(1.0, j), 3) for _, j in drops],
+        'lifts': [r(times[i]) for i, _ in lifts],
     }
 
 

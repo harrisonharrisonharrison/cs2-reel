@@ -86,9 +86,17 @@ test('bullet cam: follows a no-scope to the victim in slow motion, never through
   const shot = c.shots[0];
   assert.deepEqual(c.slow, [{ startTick: shot.start, endTick: shot.end }]);
   assert.ok(shot.start < K && shot.end > K);
+  // in the eyes until the shot (x = 800 at the kill)...
   const atKill = shot.keys.find((k) => k[0] === K);
-  // stops short of the victim (eyes at x = 1400 + …): standOff units back along the line
-  assert.ok(near(atKill[1], 800 + 600 - DEFAULT_CAMERA.bulletCam.standOff, 0.5), `at the kill: ${atKill}`);
+  assert.ok(near(atKill[1], 800, 0.5), `at the kill: ${atKill}`);
+  // ...then 545 units with the bullet: 545 / 3000 u/s ≈ 0.18 s ≈ 12 ticks, braking to a stop
+  // standOff short of the victim's eyes (x = 1400 at the kill)
+  const F = Math.round(((600 - DEFAULT_CAMERA.bulletCam.standOff) / DEFAULT_CAMERA.bulletCam.speed) * 64);
+  const arrived = shot.keys.find((k) => k[0] === K + F);
+  assert.ok(near(arrived[1], 1400 - DEFAULT_CAMERA.bulletCam.standOff, 0.5), `arrived: ${arrived}`);
+  const speedAt = (t) => shot.keys.find((k) => k[0] === t + 2)[1] - shot.keys.find((k) => k[0] === t)[1];
+  const mid = K + 2 * Math.floor(F / 4);
+  assert.ok(speedAt(K) < speedAt(mid) / 2 && speedAt(K + F - 2) < speedAt(mid) / 2, 'speeds up and brakes smoothly');
   assert.ok(c.recordEndTick >= shot.end, 'recording runs until the body is down');
 
   const wall = planCameras(plan([clip(1, 1, 640, { kill: { ...noscope, wallbang: true } })]), { camera: cam({ leadInMoves: [] }), roundEvents }, { tracks: tracks() });

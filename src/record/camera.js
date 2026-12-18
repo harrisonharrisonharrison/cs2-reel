@@ -38,8 +38,11 @@ export const DEFAULT_CAMERA = {
   bulletCam: {
     enabled: true,
     tags: ['ONE TAP', 'LONG SHOT', 'NOSCOPE'], // kills that get it (at most one per clip)
-    beforeSeconds: 0.15, // game time; it plays in slow motion (effects.slowMotionSpeed)
-    afterSeconds: 0.5,
+    beforeSeconds: 0.15, // in your eyes, looking down the line, before the shot (game time; all of it plays slowed)
+    speed: 3000, // units a second of game time the camera flies at, on average…
+    minFlightSeconds: 0.12, // …taking at least this long…
+    maxFlightSeconds: 0.45, // …and at most this long
+    afterSeconds: 0.5, // watching the body fall after arriving
     standOff: 55, // stops this far short of the victim
     minDistance: 150,
   },
@@ -47,6 +50,9 @@ export const DEFAULT_CAMERA = {
   // spectator modes during a move (free camera: your player model shows) and after it (first person)
   freeModeCommand: 'spec_mode 4',
   eyeModeCommand: 'spec_mode 2',
+  freeLeadTicks: 16, // a move that opens a clip takes over this long before recording starts
+  eyeSwitchTicks: 2, // first person is asked for this long before a move ends in the eyes
+  smoothSeconds: 0.35, // camera paths and aim points are smoothed over about this long
 };
 
 const EYE_HEIGHT = 64; // standing; crouched is about 46
@@ -132,6 +138,36 @@ export class Track {
     return r && { yaw: r.yaw, pitch: r.pitch };
   }
 
+  /**
+   * fn (eye, chest, view: any of the above) averaged around a tick, gaussian-weighted over about
+   * `seconds`, so the camera rides through strafing, crouch bobs and mouse twitches.
+   */
+  smoothed(fn, tick, seconds, tickRate = TICK_RATE) {
+    const half = Math.max(1, Math.round((seconds * tickRate) / 2));
+    const sigma = half / 2;
+    let w = 0;
+    let acc = null;
+    let yaw0 = null;
+    for (let d = -half; d <= half; d++) {
+      const v = this[fn](tick + d);
+      if (!v) continue;
+      const k = Math.exp(-(d * d) / (2 * sigma * sigma));
+      if (!acc) acc = Object.fromEntries(Object.keys(v).map((key) => [key, 0]));
+      for (const key of Object.keys(v)) {
+        let x = v[key];
+        if (key === 'yaw') {
+          yaw0 ??= x;
+          x = yaw0 + angleDelta(yaw0, x);
+        }
+        acc[key] += k * x;
+      }
+      w += k;
+    }
+    if (!acc) return this[fn](tick);
+    for (const key of Object.keys(acc)) acc[key] /= w;
+    return acc;
+  }
+
   /** Distance walked (horizontally) between two ticks. */
   walked(from, to) {
     let total = 0;
@@ -194,56 +230,90 @@ export const LEAD_INS = {
     const endEye = track.eye(C);
     const endView = track.view(C);
     if (!endEye || !endView) return null;
+    const w = cam.smoothSeconds;
     const back = mul(flatForward(endView.yaw), -cam.flyIn.distance);
     const A = near(add(add(endEye, back), up(cam.flyIn.height)));
     return {
-      keys: keysFor(S, C, (t, u) => {
+      keys: smoothKeys(keysFor(S, C, (t, u) => {
         const e = smooth(u);
-        const eye = track.eye(t);
+        // aims at the smoothed path, arriving on the exact eyes and view at the end
+        const eye = lerp(track.smoothed('eye', t, w), track.eye(t), smooth((u - 0.5) / 0.5));
         const pos = lerp(A, eye, e);
-        const toPlayer = len(sub(track.chest(t), pos)) > 8 ? lookAt(pos, track.chest(t)) : track.view(t);
-        return { ...pos, ...lerpView(toPlayer, track.view(t), smooth((u - 0.45) / 0.55)) };
-      }),
+        const chest = track.smoothed('chest', t, w);
+        const toPlayer = len(sub(chest, pos)) > 8 ? lookAt(pos, chest) : track.view(t);
+        return { ...pos, ...lerpView(toPlayer, arrivingView(track, t, u, w), smooth((u - 0.45) / 0.55)) };
+      })),
     };
   },
 
   chase(track, S, C, cam, near, tickRate) {
     const lag = Math.round(cam.chase.lagSeconds * tickRate);
     if (track.walked(S - lag, C) < cam.chase.minPathUnits) return null;
+    const w = cam.smoothSeconds;
     return {
-      keys: keysFor(S, C, (t, u) => {
-        const pos = near(add(track.eye(t - lag), up(cam.chase.height)));
-        const look = lookAt(pos, track.chest(t));
-        return { ...pos, ...lerpView(look, track.view(t), smooth((u - 0.6) / 0.4)) };
-      }),
+      keys: smoothKeys(keysFor(S, C, (t, u) => {
+        const pos = near(add(track.smoothed('eye', t - lag, w * 1.5), up(cam.chase.height)));
+        const look = lookAt(pos, track.smoothed('chest', t, w));
+        return { ...pos, ...lerpView(look, arrivingView(track, t, u, w), smooth((u - 0.6) / 0.4)) };
+      })),
     };
   },
 
   orbit(track, S, C, cam, near) {
     const endView = track.view(C);
     if (!endView) return null;
+    const w = cam.smoothSeconds;
     const endAngle = endView.yaw + 180; // finishes behind you, facing where you look
     return {
-      keys: keysFor(S, C, (t, u) => {
+      keys: smoothKeys(keysFor(S, C, (t, u) => {
         const a = rad(endAngle - cam.orbit.degrees * (1 - smooth(u)));
-        const c = track.chest(t);
+        const c = track.smoothed('chest', t, w);
         const pos = near({ x: c.x + Math.cos(a) * cam.orbit.radius, y: c.y + Math.sin(a) * cam.orbit.radius, z: c.z + cam.orbit.height });
-        return { ...pos, ...lerpView(lookAt(pos, c), track.view(t), smooth((u - 0.7) / 0.3)) };
-      }),
+        return { ...pos, ...lerpView(lookAt(pos, c), arrivingView(track, t, u, w), smooth((u - 0.7) / 0.3)) };
+      })),
     };
   },
 
   reverseChase(track, S, C, cam, near, tickRate) {
     const ahead = Math.round(cam.reverseChase.aheadSeconds * tickRate);
     if (track.walked(S, C + ahead) < cam.reverseChase.minPathUnits) return null;
+    const w = cam.smoothSeconds;
     return {
-      keys: keysFor(S, C, (t) => {
-        const pos = near(add(track.eye(Math.min(t + ahead, C + ahead)), up(cam.reverseChase.height)));
-        return { ...pos, ...lookAt(pos, track.chest(t)) };
-      }),
+      keys: smoothKeys(keysFor(S, C, (t) => {
+        const pos = near(add(track.smoothed('eye', Math.min(t + ahead, C + ahead), w * 1.5), up(cam.reverseChase.height)));
+        return { ...pos, ...lookAt(pos, track.smoothed('chest', t, w)) };
+      })),
     };
   },
 };
+
+/** The player's view, smoothed until late in the move, then exactly theirs at the end. */
+function arrivingView(track, t, u, w) {
+  return lerpView(track.smoothed('view', t, w), track.view(t), smooth((u - 0.7) / 0.3));
+}
+
+/**
+ * Evens out the kinks keepNearPath and the path leave in a list of keys: each key averaged with
+ * its neighbours (radius keys either side, fewer near the ends, so the first and last keys stay
+ * exactly where they are).
+ */
+export function smoothKeys(keys, radius = 3) {
+  return keys.map((k, i) => {
+    const r = Math.min(radius, i, keys.length - 1 - i);
+    if (r === 0) return k;
+    const out = [k[0], 0, 0, 0, 0, 0];
+    let w = 0;
+    for (let d = -r; d <= r; d++) {
+      const q = keys[i + d];
+      const wt = r + 1 - Math.abs(d);
+      for (let j = 1; j <= 4; j++) out[j] += wt * q[j];
+      out[5] += wt * (k[5] + angleDelta(k[5], q[5]));
+      w += wt;
+    }
+    for (let j = 1; j <= 5; j++) out[j] = +(out[j] / w).toFixed(j >= 4 ? 3 : 2);
+    return out;
+  });
+}
 
 export function bulletCam(track, victim, K, cam, tickRate) {
   const bc = cam.bulletCam;
@@ -257,15 +327,21 @@ export function bulletCam(track, victim, K, cam, tickRate) {
   const dir = mul(line, 1 / dist);
   const stop = add(from, mul(dir, dist - bc.standOff));
   const side = mul({ x: -dir.y, y: dir.x, z: 0 }, 18); // a slight drift while the body falls
+  const aim = lookAt(from, head);
+  // in your eyes looking down the line until the shot, then off with the bullet: the flight
+  // takes longer the farther it goes, and speeds up and brakes smoothly
   const pre = Math.max(2, Math.round(bc.beforeSeconds * tickRate));
+  const flightSeconds = Math.min(bc.maxFlightSeconds, Math.max(bc.minFlightSeconds, (dist - bc.standOff) / bc.speed));
+  const F = Math.max(4, Math.round(flightSeconds * tickRate));
   const post = Math.max(2, Math.round(bc.afterSeconds * tickRate));
-  const flight = keysFor(K - pre, K, (t, u) => ({ ...lerp(from, stop, u), ...lookAt(from, head) }));
-  const fall = keysFor(K, K + post, (t, u) => {
+  const wait = keysFor(K - pre, K, () => ({ ...from, ...aim }));
+  const flight = keysFor(K, K + F, (t, u) => ({ ...lerp(from, stop, smooth(u)), ...aim }));
+  const fall = keysFor(K + F, K + F + post, (t, u) => {
     const pos = add(stop, mul(side, smooth(u)));
-    const target = lerp(head, add(body, up(22)), smooth(u / 0.4));
+    const target = lerp(victim.eye(t) ?? head, add(victim.origin(t) ?? body, up(22)), smooth(u / 0.5));
     return { ...pos, ...lookAt(pos, target) };
   });
-  return { keys: [...flight, ...fall.slice(1)], start: K - pre, end: K + post };
+  return { keys: [...wait, ...flight.slice(1), ...fall.slice(1)], start: K - pre, end: K + F + post, arrive: K + F };
 }
 
 export function pullOut(track, K, cam, tickRate, limitTick) {
@@ -284,7 +360,7 @@ export function pullOut(track, K, cam, tickRate, limitTick) {
     end: E,
     keys: keysFor(S, E, (t, u) => {
       const pos = lerp(eye0, target, smooth(u));
-      return { ...pos, ...lerpView(view0, lookAt(pos, track.chest(t)), smooth(u * 1.4)) };
+      return { ...pos, ...lerpView(view0, lookAt(pos, track.smoothed('chest', t, cam.smoothSeconds)), smooth(u * 1.4)) };
     }),
   };
 }

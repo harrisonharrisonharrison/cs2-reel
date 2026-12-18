@@ -255,7 +255,7 @@ highlight gets one lead-in, taken in turn from this list, skipping ones that don
 And during or after the clip:
 
 - **Bullet cam:** on the longest `ONE TAP`, `LONG SHOT` or `NOSCOPE` kill of a clip (more than
-  150 units away), the camera leaves your eyes just before the shot, flies down the line of the
+  150 units away), the camera leaves your eyes as the shot is fired, flies down the line of the
   bullet, stops short of the victim and watches the body fall, in slow motion
   (`effects.slowMotionSpeed`, even with `effects.slowMotion` off). Never for wallbangs: the camera
   would fly through the wall.
@@ -269,7 +269,20 @@ that move off, or shorten it (`flyIn.distance`, `orbit.radius`).
 
 During a move the spectator camera is switched to free camera (`spec_mode 4`), so your player
 model shows and the first-person gun doesn't, and back to first person (`spec_mode 2`) after it.
-The agent holds the camera on your exact eye view until the game is back in first person.
+The game takes a frame or two to switch, so the agent works around the switches:
+
+- A move that opens a clip takes over during the pre-roll (`freeLeadTicks`, 16 ticks), so the
+  free camera is in place on the first recorded frame.
+- First person is asked for `eyeSwitchTicks` (2) before a move ends in your eyes, while the
+  camera is all but there, so no frame shows the free camera from inside your head.
+- A move that closes a clip (the pull-out) holds its last pose until the recording stops.
+
+The camera runs on the game's interpolated time, so it moves every frame at 240 fps instead of
+once a tick, and glides through its keyframes on a smooth curve. Paths and aim points are
+smoothed over about a third of a second (`smoothSeconds`), so the camera rides through strafing,
+crouching and mouse twitches; each lead-in still ends exactly on your eyes and view. The bullet
+cam waits in your eyes until the shot, then flies with the bullet, speeding up and braking
+smoothly (about 3000 units a second of game time, 0.12–0.45 s), and watches the body fall.
 
 Settings, under `camera` (every setting is in `src/record/camera.js`):
 
@@ -349,29 +362,52 @@ song before it starts recording, so a missing song or Python problem shows up ri
 drops at 0:45, 1:52`, and saves it next to the song as `drift.beats.json`. Reels do this on their own
 the first time a song is used; after that it comes from that file.
 
-**What the beat detector finds** (`tools/beats.py`, using librosa): every beat (to a few
-milliseconds), the bars (the first beat of every 4), accents (the hardest-hitting beats) and drops
-(bars after which the song gets much louder).
+**What the beat detector finds** (`tools/beats.py`, using librosa):
 
-**How kills get onto beats.** The reel goes clip by clip. When at least `minGapSeconds` (10) of video
-have passed since the last kill on a beat, the next clip's key kill is moved onto a nearby beat:
-a drop if one is in reach, else the start of a bar, else an accent, else any beat. The key kill is
-the slowed-down kill if the clip has one (a flick or a one tap), otherwise the last kill (the end of
-a multi-kill). The kill is only moved by trimming dead time:
+- **Beats.** Most frag-movie music (house, EDM, hip-hop, phonk) is made on a fixed grid, so the
+  detector fits one steady grid (tempo and phase) to the whole song, placed by where the kicks
+  hit. That keeps every beat within a few milliseconds from the first bar to the last; a beat
+  tracker on its own drifts and can settle on the off-beat. Songs that don't keep a steady tempo
+  fall back to the tracker's beats (`"steady": false` in the beats file).
+- **Bars**: the first beat of every 4, from where the bass comes in and the chords change.
+- **Accents**: the hardest-hitting beats.
+- **Drops**: bars after which the next two bars carry much more bass than the two before, each
+  with a strength (0–1). Smaller steps up are **lifts**.
 
-- the start of its clip, always keeping `minLeadSeconds` (1.5 s) before the kill, and
-- the end of the clip before it, always keeping `minTailSeconds` (1 s) after that clip's last kill.
+`beats` prints them, e.g. `eotn.mp3: 154.0 BPM, 2:09 long, 334 beats, 84 bars, 41 accents, drops at
+0:12, 0:50, 1:40`. If a drop sits a beat early or late to your ear, edit `drops` in the song's
+`.beats.json`: it is only rewritten if the song file changes (or `beats --force`).
 
-At most `maxTrimSeconds` (2 s) comes off either end. Nothing is sped up or slowed down for the
-music, nothing between kills is cut, a camera lead-in or pull-out is never trimmed, and if no beat
-is in reach the clip stays as it was. The song starts so that a bar begins exactly when the first
-clip does (`startOnDownbeat`), and fades out at the end. The game sound stays under it, quieter.
+**How kills get onto beats.** Drops come first:
 
-The log says which kills landed on the beat:
+1. **Where the song starts.** Every bar of the song is tried as the starting point (it plays from
+   there as the first clip starts). The one chosen puts the song's drops on the best kills in
+   reach: a drop goes to a high-scoring clip if the timeline can get its kill there.
+2. **Drops on kills.** To get a kill onto a drop, dead time comes off the clips before it (as many
+   as it takes), so the kill hits exactly on the drop. A kill on a drop gets a short white flash
+   (`dropFlash`).
+3. **Beat hits now and then.** Between drops, when at least `minGapSeconds` (10) of video have
+   passed since the last kill on a beat, the next clip's key kill goes onto a nearby beat: a lift
+   or the start of a bar if one is in reach, else an accent, else any beat. These never knock a
+   drop off its kill.
+
+The key kill is the slowed-down kill if the clip has one (a flick or a one tap), otherwise the
+last kill (the end of a multi-kill). Kills are only moved by trimming dead time:
+
+- the start of a clip, always keeping `minLeadSeconds` (1.5 s) before its kill, and
+- the end of a clip, always keeping `minTailSeconds` (1 s) after its last kill.
+
+At most `maxTrimSeconds` (2 s) comes off either end of a clip. Nothing is sped up or slowed down
+for the music, nothing between kills is cut, a camera lead-in or pull-out is never trimmed, and if
+no beat is in reach the clip stays as it was. The song fades out at the end, and the game sound
+stays under it, quieter. Picture and sound are put together frame-exact, so a kill on a beat is
+within a few milliseconds of it in the finished video.
+
+The log says which kills landed where:
 
 ```
-video: part 4/12 (7.3s, 1 slow-motion moment(s), kill on the downbeat at 24.53s)
-music: drift.mp3 (128 BPM, from 1.9s): 4 of 12 kills on the beat
+video: part 3/12 (6.2s, kill on the drop at 11.85s)
+music: eotn.mp3 (154 BPM, from 1.1s): 7 of 12 kills on the beat, 2 of 2 drop(s) on a kill
 ```
 
 Settings, under `music`:
@@ -392,7 +428,9 @@ Settings, under `music`:
   "minLeadSeconds": 1.5,
   "minTailSeconds": 1.0,
   "maxTrimSeconds": 2.0,
-  "onlyStrongBeats": false
+  "onlyStrongBeats": false,
+  "dropsFirst": true,
+  "dropFlash": true
 }
 ```
 
@@ -401,6 +439,8 @@ Settings, under `music`:
 - `onlyStrongBeats: true` leaves out plain beats, so hits only land on bars, accents and drops.
 - `python`: the Python to run (`python` on Windows, `python3` elsewhere, or a full path).
 - `sync: false` keeps the music but doesn't move any kill.
+- `dropsFirst: false` starts the song on its first bar after `offsetSeconds` and doesn't plan
+  around drops (they still count as the best beats to land on); `dropFlash: false` drops the flash.
 
 ## Disk space and cleanup
 

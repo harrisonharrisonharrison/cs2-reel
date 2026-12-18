@@ -6,6 +6,8 @@ import { spawn } from 'node:child_process';
 import { blendFrames, effectsGraph, slowRanges } from './effects.js';
 import { planSync, syncInfo, trimRanges } from '../music.js';
 
+const dropsIn = (beats, offset, length) => (beats.drops ?? []).filter((t) => t - offset > 0 && t - offset < length).length;
+
 const FONT_CANDIDATES = [
   'C:/Windows/Fonts/arialbd.ttf',
   'C:/Windows/Fonts/segoeuib.ttf',
@@ -105,8 +107,10 @@ export async function buildVideo({ title, segments, workDir, out, reel, effects,
     if (font) fs.copyFileSync(font, path.join(workDir, 'font.ttf'));
     else log('no font found (set reel.fontFile): the video will have no text');
 
-    const encode = ['-c:v', 'libx264', '-preset', reel.preset, '-crf', String(reel.crf), '-pix_fmt', 'yuv420p', '-r', String(fps),
-      '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2'];
+    // Picture and sound are made and joined separately, the sound as PCM: joined AAC parts carry
+    // encoder priming that pushes the picture ~21 ms behind the sound, enough to miss a beat.
+    const videoEnc = ['-c:v', 'libx264', '-preset', reel.preset, '-crf', String(reel.crf), '-pix_fmt', 'yuv420p', '-r', String(fps), '-an'];
+    const audioEnc = ['-c:a', 'pcm_s16le', '-ar', '48000', '-ac', '2', '-vn'];
     const fit = fitFilter(reel);
     const parts = [];
 
@@ -136,9 +140,9 @@ export async function buildVideo({ title, segments, workDir, out, reel, effects,
       await run(reel.ffmpegPath, ['-y',
         '-f', 'lavfi', '-i', `color=c=0x101418:s=${W}x${H}:r=${fps}:d=${d}`,
         '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo',
-        '-vf', [...filters, ...fades('fade', reel.fadeSeconds, d)].join(',') || 'null',
-        '-t', String(d), ...encode, 'seg_000.mp4'], { cwd: workDir });
-      parts.push('seg_000.mp4');
+        '-map', '0:v', '-vf', [...filters, ...fades('fade', reel.fadeSeconds, d)].join(',') || 'null', '-t', String(d), ...videoEnc, 'seg_000.mp4',
+        '-map', '1:a', '-t', String(d), ...audioEnc, 'seg_000.wav'], { cwd: workDir });
+      parts.push('seg_000');
     }
 
     let warnedChoppy = false;
@@ -171,36 +175,49 @@ export async function buildVideo({ title, segments, workDir, out, reel, effects,
         fs.writeFileSync(path.join(workDir, name), segment.label);
         vf.push(`${drawText(name, { size: Math.round(H / 30), y: `h-${Math.round(H / 7)}` })}:enable='lt(t,${reel.labelSeconds})'`);
       }
+      if (synced?.kind === 'drop' && music?.settings?.dropFlash !== false) {
+        // a short white flash on the drop: bright for two frames, fading over two more
+        const at = synced.kill - sync.segments[i].startFrame / fps;
+        const box = (alpha, from, to) => `drawbox=x=0:y=0:w=iw:h=ih:color=white@${alpha}:t=fill:enable='between(t,${from.toFixed(4)},${to.toFixed(4)})'`;
+        vf.push(box(0.7, at, at + 1.5 / fps), box(0.3, at + 1.5 / fps, at + 3.5 / fps));
+      }
       vf.push(...fades('fade', f, d));
       const af = ['apad', ...fades('afade', f, d)].join(',');
       const filter = [...graph, `[vfx]${vf.join(',')}[v]`, `[afx]${af}[a]`].join(';');
 
-      const seg = `seg_${String(n).padStart(3, '0')}.mp4`;
+      const seg = `seg_${String(n).padStart(3, '0')}`;
       const cut = ['-ss', trimStart.toFixed(4), '-t', src.toFixed(4)];
       await run(reel.ffmpegPath, ['-y', ...cut, '-i', segment.video,
         ...(segment.audio ? [...cut, '-i', segment.audio] : ['-f', 'lavfi', '-t', src.toFixed(3), '-i', 'anullsrc=r=48000:cl=stereo']),
-        '-filter_complex', filter, '-map', '[v]', '-map', '[a]', '-frames:v', String(frames), '-t', d.toFixed(4), ...encode, seg], { cwd: workDir });
+        '-filter_complex', filter,
+        '-map', '[v]', '-frames:v', String(frames), '-t', d.toFixed(4), ...videoEnc, `${seg}.mp4`,
+        '-map', '[a]', '-t', d.toFixed(4), ...audioEnc, `${seg}.wav`], { cwd: workDir });
       parts.push(seg);
     }
 
-    fs.writeFileSync(path.join(workDir, 'list.txt'), parts.map((p) => `file '${p}'`).join('\n'));
+    fs.writeFileSync(path.join(workDir, 'video.txt'), parts.map((p) => `file '${p}.mp4'`).join('\n'));
+    fs.writeFileSync(path.join(workDir, 'audio.txt'), parts.map((p) => `file '${p}.wav'`).join('\n'));
     const outAbs = path.resolve(out);
     fs.mkdirSync(path.dirname(outAbs), { recursive: true });
-    const joined = music ? path.join(workDir, 'joined.mp4') : outAbs;
-    await run(reel.ffmpegPath, ['-y', '-f', 'concat', '-safe', '0', '-i', 'list.txt', '-c', 'copy', '-movflags', '+faststart', joined], { cwd: workDir });
+    await run(reel.ffmpegPath, ['-y', '-f', 'concat', '-safe', '0', '-i', 'video.txt', '-c', 'copy', 'joined.mp4'], { cwd: workDir });
+    await run(reel.ffmpegPath, ['-y', '-f', 'concat', '-safe', '0', '-i', 'audio.txt', '-c', 'copy', 'joined.wav'], { cwd: workDir });
+    const length = await durationOf(reel.ffprobePath, path.join(workDir, 'joined.mp4'));
+    const finish = ['-map', '0:v', '-map', '[a]', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2', '-t', length.toFixed(4), '-movflags', '+faststart', outAbs];
     let musicInfo = null;
-    if (music) {
-      const length = await durationOf(reel.ffprobePath, joined);
+    if (!music) {
+      await run(reel.ffmpegPath, ['-y', '-i', 'joined.mp4', '-i', 'joined.wav', '-filter_complex', '[1:a]anull[a]', ...finish], { cwd: workDir });
+    } else {
       const m = music.settings ?? {};
       const fadeOut = Math.min(m.fadeOutSeconds ?? 2.5, length / 2);
-      const songAudio = [`[1:a]aresample=48000,volume=${m.volume ?? 0.9}`, fadeOut > 0 && `afade=t=out:st=${(length - fadeOut).toFixed(3)}:d=${fadeOut.toFixed(3)}`].filter(Boolean).join(',');
-      await run(reel.ffmpegPath, ['-y', '-i', joined, '-ss', String(sync.offset), '-i', music.song,
-        '-filter_complex', `[0:a]volume=${m.gameVolume ?? 0.45}[g];${songAudio}[m];[g][m]amix=inputs=2:duration=first:normalize=0[a]`,
-        '-map', '0:v', '-map', '[a]', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-movflags', '+faststart', outAbs], { cwd: workDir });
+      const songAudio = [`[2:a]aresample=48000,volume=${m.volume ?? 0.9}`, fadeOut > 0 && `afade=t=out:st=${(length - fadeOut).toFixed(3)}:d=${fadeOut.toFixed(3)}`].filter(Boolean).join(',');
+      await run(reel.ffmpegPath, ['-y', '-i', 'joined.mp4', '-i', 'joined.wav', '-ss', String(sync.offset), '-i', music.song,
+        '-filter_complex', `[1:a]volume=${m.gameVolume ?? 0.45}[g];${songAudio}[m];[g][m]amix=inputs=2:duration=first:normalize=0[a]`, ...finish], { cwd: workDir });
       const kills = sync.segments.filter((s) => s.synced).map((s) => s.synced);
-      musicInfo = { song: music.song, tempo: music.beats.tempo, offset: sync.offset, synced: kills.length, kills };
-      const onBeat = segments.filter((s) => s.sync?.keyKill != null).length;
-      log(`music: ${path.basename(music.song)} (${Math.round(music.beats.tempo)} BPM, from ${sync.offset.toFixed(1)}s): ${kills.length} of ${onBeat} kills on the beat`);
+      musicInfo = { song: music.song, tempo: music.beats.tempo, offset: sync.offset, synced: kills.length, drops: sync.drops, kills };
+      const withKill = segments.filter((s) => s.sync?.keyKill != null).length;
+      const inReel = dropsIn(music.beats, sync.offset, length);
+      log(`music: ${path.basename(music.song)} (${Math.round(music.beats.tempo)} BPM, from ${sync.offset.toFixed(1)}s): ${kills.length} of ${withKill} kills on the beat` +
+        (inReel ? `, ${sync.drops} of ${inReel} drop(s) on a kill` : ''));
     }
     const total = await durationOf(reel.ffprobePath, outAbs);
     log(`video: ${outAbs} (${total.toFixed(1)}s)`);

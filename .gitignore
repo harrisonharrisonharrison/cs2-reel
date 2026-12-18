@@ -7,3 +7,4 @@ config.json
 # songs and their beat files (music/README.md stays)
 music/*
 !music/README.md
+__pycache__/

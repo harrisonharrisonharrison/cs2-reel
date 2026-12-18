@@ -72,7 +72,10 @@
       "beforeSeconds": 0.15,
       "afterSeconds": 0.5,
       "standOff": 55,
-      "minDistance": 150
+      "minDistance": 150,
+      "speed": 3000,
+      "minFlightSeconds": 0.12,
+      "maxFlightSeconds": 0.45
     },
     "pullOut": {
       "enabled": true,
@@ -83,7 +86,10 @@
       "back": 45
     },
     "freeModeCommand": "spec_mode 4",
-    "eyeModeCommand": "spec_mode 2"
+    "eyeModeCommand": "spec_mode 2",
+    "freeLeadTicks": 16,
+    "eyeSwitchTicks": 2,
+    "smoothSeconds": 0.35
   },
   "music": {
     "file": "",
@@ -100,7 +106,9 @@
     "minLeadSeconds": 1.5,
     "minTailSeconds": 1.0,
     "maxTrimSeconds": 2.0,
-    "onlyStrongBeats": false
+    "onlyStrongBeats": false,
+    "dropsFirst": true,
+    "dropFlash": true
   },
   "autoRender": false,
   "record": {

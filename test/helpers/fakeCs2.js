@@ -51,6 +51,7 @@ export class FakeCs2 {
 
   exec(cmd) {
     this.commands.push(cmd);
+    (this.commandTicks ??= []).push(this.tick);
     const [name, ...rest] = cmd.match(/"[^"]*"|\S+/g);
     const arg = rest.join(' ');
     switch (name) {

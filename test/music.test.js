@@ -61,7 +61,6 @@ test('the clip before gives up some of its tail when a camera lead-in has to sta
   assert.equal(c.trimStart, 0, 'the lead-in is untouched');
   assert.ok(c.synced, 'synced from the tail of the clip before');
   assert.ok(a.trimEnd > 0 && a.trimEnd <= 8 - 5 - DEFAULT_MUSIC.minTailSeconds + 1e-9);
-  assert.ok(Math.abs(a.trimEnd * FPS - Math.round(a.trimEnd * FPS)) < 0.01, 'whole frames');
   assert.ok(isBeat(a.frames / FPS + 4, b, plan.offset));
 });
 
@@ -86,6 +85,50 @@ test('no music, sync off, or no beat in reach: the clips stay as they are', () =
   ]) {
     assert.deepEqual(p.segments.map((s) => [s.trimStart, s.trimEnd, s.synced]), [[0, 0, null]]);
     assert.equal(p.segments[0].frames, 8 * FPS);
+  }
+});
+
+test('drops first: the song starts where its drop lands on the best kill in reach', () => {
+  const b = { ...beats({ duration: 120 }), drops: [40.25], dropStrength: [0.8] };
+  // the 4th clip is the big one
+  const segments = [6, 8, 7, 25, 9, 5, 7].map((score) => seg({ score }));
+  const plan = planSync(segments, b, { music: music({ startOnDownbeat: true }), fps: FPS, startAt: 2.5 });
+  const drop = plan.segments.findIndex((s) => s.synced?.kind === 'drop');
+  assert.equal(drop, 3, 'the drop goes on the best clip');
+  assert.equal(plan.drops, 1);
+  const s = plan.segments[drop];
+  assert.ok(Math.abs(s.synced.kill - (40.25 - plan.offset)) < 1e-6, 'exactly on the drop');
+  assert.ok(b.downbeats.some((d) => Math.abs(d - plan.offset - 2.5) < 1e-6), 'the song still starts on a bar');
+  // and the kill really is there: count the frames before it
+  assert.ok(Math.abs(s.startFrame / FPS + 5 - s.trimStart - s.synced.kill) < 1e-3);
+});
+
+test('to reach a drop, dead time comes off several clips', () => {
+  // song fixed to start at 0: the drop at 27.25 s needs the big clip (kill at 4*8 + 5 = 37 s
+  // untrimmed) 9.75 s earlier, more than any one or two clips can give
+  const b = { ...beats(), drops: [27.25], dropStrength: [1] };
+  const segments = [5, 5, 5, 5, 30].map((score) => seg({ score }));
+  const plan = planSync(segments, b, { music: music({ offsetSeconds: 0, minGapSeconds: 100 }), fps: FPS });
+  assert.equal(plan.offset, 0);
+  const s = plan.segments[4];
+  assert.equal(s.synced?.kind, 'drop');
+  assert.ok(Math.abs(s.startFrame / FPS + 5 - s.trimStart - 27.25) < 1e-3);
+  const trimmed = plan.segments.filter((x) => x.trimStart > 0 || x.trimEnd > 0).length;
+  assert.ok(trimmed >= 3, `${trimmed} clips trimmed`);
+  // (a synced clip's start may move a fraction of a frame more, to land exactly)
+  for (const x of plan.segments) assert.ok(x.trimStart <= 2 + 1 / FPS && x.trimEnd <= 2 + 1e-6, 'never more than maxTrimSeconds an end');
+});
+
+test('beat hits between drops leave the drops on their kills', () => {
+  const b = { ...beats(), drops: [30.25, 70.25], dropStrength: [0.7, 0.9] };
+  const segments = Array.from({ length: 14 }, (_, i) => seg({ duration: 7, kills: [4.5], keyKill: 4.5, score: 5 + ((i * 7) % 11) }));
+  const plan = planSync(segments, b, { music: music({ startOnDownbeat: true, minGapSeconds: 8 }), fps: FPS, startAt: 2.5 });
+  const synced = plan.segments.filter((s) => s.synced);
+  assert.equal(plan.drops, 2, 'both drops on a kill');
+  assert.ok(synced.length > 2, 'and some beat hits besides');
+  for (const s of synced) {
+    const at = s.startFrame / FPS + 4.5 - s.trimStart;
+    assert.ok(Math.abs(at - (s.synced.beat - plan.offset)) <= 0.5 / FPS + 1e-3, `${s.synced.kind} at ${at}`);
   }
 });
 
@@ -187,8 +230,11 @@ test('tools/beats.py finds the beats, bars and drop of a song', { skip: !hasLibr
     assert.ok(b.beats.length > 55);
     assert.ok(b.beats.every((t) => truth(t) < 0.02), 'every beat within 20 ms');
     assert.ok(b.downbeats.every((t) => Math.abs(((t - 0.8) / 2) - Math.round((t - 0.8) / 2)) * 2 < 0.02), 'bars start on the right beat');
+    assert.equal(b.steady, true, 'a steady grid');
     assert.equal(b.drops.length, 1);
     assert.ok(Math.abs(b.drops[0] - 16.8) < 0.02, `drop at ${b.drops[0]}`);
+    assert.ok(b.dropStrength[0] > 0.35 && b.dropStrength[0] <= 1);
+    assert.ok(Array.isArray(b.lifts));
     assert.ok(fs.existsSync(path.join(dir, 'song.beats.json')), 'cached next to the song');
     const again = songBeats(song, { music: { ...DEFAULT_MUSIC, python: 'no-such-python' }, log: () => {} });
     assert.deepEqual(again.beats, b.beats, 'the second time comes from the cache');

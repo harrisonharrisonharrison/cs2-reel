@@ -8,7 +8,7 @@
 //   at     {tick, cmds}     run cmds on the first frame the demo reaches tick, reply {tick}
 //   lock   {steamId|null}   keep spectating this player (reply {index})
 //   camera {program|null}    camera moves to play: {steamId, tickRate, freeMode, eyeMode, shots}
-//                            shots: [{start, end, blendIn, blendOut, keys: [[tick, x, y, z, pitch, yaw], …]}]
+//                            shots: [{start, end, blendIn, blendOut, holdStart?, holdEnd?, keys: [[tick, x, y, z, pitch, yaw], …]}]
 // Events out: {event: 'hello'|'recordStart'|'recordEnd', ...}
 {
 	const ID = 'cs2-reel-agent';
@@ -136,14 +136,20 @@
 		};
 	}
 
-	/** Demo time in ticks with the fraction between ticks, for smooth motion at high frame rates. */
-	function floatTick(rate) {
+	/**
+	 * Demo time in ticks, with the fraction between ticks, for smooth motion at high frame rates.
+	 * The view event's curTime is the game's interpolated time for this frame; demo time and the
+	 * demo tick only move once a tick, which at 240 fps would hold the camera for four frames and
+	 * then jump. curTime is mapped onto demo ticks with an offset that is set again after a seek.
+	 */
+	function floatTick(rate, e) {
 		const tick = mirv.getDemoTick();
 		if (tick === undefined) return undefined;
-		const time = mirv.getDemoTime ? mirv.getDemoTime() : undefined;
+		let time = e && typeof e.curTime === 'number' ? e.curTime : undefined;
+		if (time === undefined && mirv.getDemoTime) time = mirv.getDemoTime();
 		if (time === undefined || time === null) return tick;
 		const f = time * rate;
-		if (tickOffset === null || Math.abs(f + tickOffset - tick) > 1) tickOffset = tick - f;
+		if (tickOffset === null || Math.abs(f + tickOffset - tick) > 1.5) tickOffset = tick - f;
 		return f + tickOffset;
 	}
 
@@ -171,41 +177,82 @@
 		return pawn === null ? null : pawn.getObserverMode();
 	}
 
+	function keyPose(k) {
+		return { x: k[1], y: k[2], z: k[3], pitch: k[4], yaw: k[5] };
+	}
+
+	/** Catmull-Rom through the keys: smooth speed through every key, where straight lines would kink. */
 	function poseAt(keys, t) {
+		const last = keys.length - 1;
 		if (t <= keys[0][0]) return keyPose(keys[0]);
-		if (t >= keys[keys.length - 1][0]) return keyPose(keys[keys.length - 1]);
+		if (t >= keys[last][0]) return keyPose(keys[last]);
 		let lo = 0;
-		let hi = keys.length - 1;
+		let hi = last;
 		while (hi - lo > 1) {
 			const mid = (lo + hi) >> 1;
 			if (keys[mid][0] <= t) lo = mid;
 			else hi = mid;
 		}
-		const a = keys[lo];
-		const b = keys[hi];
-		return mix(keyPose(a), keyPose(b), (t - a[0]) / (b[0] - a[0]));
-	}
-
-	function keyPose(k) {
-		return { x: k[1], y: k[2], z: k[3], pitch: k[4], yaw: k[5] };
+		const k0 = keys[Math.max(0, lo - 1)];
+		const k1 = keys[lo];
+		const k2 = keys[hi];
+		const k3 = keys[Math.min(last, hi + 1)];
+		const u = (t - k1[0]) / (k2[0] - k1[0]);
+		const cr = (a, b, c, d) => 0.5 * (2 * b + (c - a) * u + (2 * a - 5 * b + 4 * c - d) * u * u + (3 * b - a - 3 * c + d) * u * u * u);
+		// yaw unwrapped around k1, so a turn through ±180° doesn't spin the long way
+		const y1 = k1[5];
+		const y0 = y1 + angleDelta(y1, k0[5]);
+		const y2 = y1 + angleDelta(y1, k2[5]);
+		const y3 = y2 + angleDelta(k2[5], k3[5]);
+		return {
+			x: cr(k0[1], k1[1], k2[1], k3[1]),
+			y: cr(k0[2], k1[2], k2[2], k3[2]),
+			z: cr(k0[3], k1[3], k2[3], k3[3]),
+			pitch: cr(k0[4], k1[4], k2[4], k3[4]),
+			yaw: cr(y0, y1, y2, y3),
+		};
 	}
 
 	function view(p) {
 		return { x: p.x, y: p.y, z: p.z, rX: p.pitch, rY: p.yaw, rZ: 0 };
 	}
 
-	function cameraFrame() {
+	function toFirstPerson() {
+		const index = controllerIndexOf(program.steamId);
+		if (index !== null) mirv.exec('spec_player ' + index);
+		mirv.exec(program.eyeMode);
+	}
+
+	/**
+	 * A shot plays from start to end. One that opens the recording (holdStart) takes over during
+	 * the pre-roll, so the free camera is already in place on the first recorded frame; one that
+	 * closes it (holdEnd) keeps its last pose until the program is cleared, so no first-person
+	 * frame slips in before the recording stops.
+	 */
+	function activeShot(t) {
+		const lead = program.freeLeadTicks;
+		return program.shots.find((s) => (s.holdStart ? s.start - lead : s.start) <= t && (s.holdEnd || t <= s.end));
+	}
+
+	function cameraFrame(e) {
 		if (!program) return undefined;
-		const t = floatTick(program.tickRate);
+		const t = floatTick(program.tickRate, e);
 		if (t === undefined) return undefined;
-		const shot = program.shots.find((s) => s.start <= t && t <= s.end);
+		const shot = activeShot(t);
 		const eye = liveEye();
 
 		if (shot) {
 			if (!override || override.shot !== shot) {
 				// third person: free camera, so the player model shows and the first-person gun doesn't
 				mirv.exec(program.freeMode);
-				override = { shot: shot };
+				override = { shot: shot, switched: false };
+			}
+			// back to first person a moment before the shot ends, while the camera is all but in
+			// the eyes: the game takes a frame or two to switch, and those frames would otherwise
+			// show the free camera from inside the player's head
+			if (!shot.holdEnd && shot.blendOut > 0 && !override.switched && t >= shot.end - program.eyeSwitchTicks) {
+				toFirstPerson();
+				override.switched = true;
 			}
 			let pose = poseAt(shot.keys, t);
 			if (eye && shot.blendIn > 0 && t < shot.start + shot.blendIn) pose = mix(eye, pose, smooth((t - shot.start) / shot.blendIn));
@@ -214,11 +261,9 @@
 		}
 
 		if (override) {
-			// back to first person: keep showing the live eye view until the game has switched
+			// after the shot: the live eye view until the game shows first person on our player
 			if (override.handover === undefined) {
-				const index = controllerIndexOf(program.steamId);
-				if (index !== null) mirv.exec('spec_player ' + index);
-				mirv.exec(program.eyeMode);
+				if (!override.switched) toFirstPerson();
 				override = { handover: 0 };
 			}
 			override.handover++;
@@ -271,6 +316,8 @@
 							freeMode: msg.program.freeMode || 'spec_mode 4',
 							eyeMode: msg.program.eyeMode || 'spec_mode 2',
 							eyeModeValue: msg.program.eyeModeValue === undefined ? 2 : msg.program.eyeModeValue,
+							freeLeadTicks: msg.program.freeLeadTicks === undefined ? 16 : msg.program.freeLeadTicks,
+							eyeSwitchTicks: msg.program.eyeSwitchTicks === undefined ? 2 : msg.program.eyeSwitchTicks,
 							shots: msg.program.shots,
 						};
 					} else {
@@ -321,7 +368,7 @@
 	});
 
 	const hasCamera = Boolean(mirv.events.cViewRenderSetupView);
-	if (hasCamera) mirv.events.cViewRenderSetupView.on(ID, () => cameraFrame());
+	if (hasCamera) mirv.events.cViewRenderSetupView.on(ID, (e) => cameraFrame(e));
 	mirv.events.recordStart.on(ID, (e) => send({ event: 'recordStart', takeFolder: e.takeFolder }));
 	mirv.events.recordEnd.on(ID, () => send({ event: 'recordEnd' }));
 
