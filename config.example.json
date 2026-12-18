@@ -140,6 +140,8 @@
     "labels": true,
     "fontFile": "",
     "stretch": false,
+    "look": "fragmovie",
+    "lookStrength": 1,
     "loudness": -14,
     "truePeak": -1,
     "endHoldSeconds": 1,

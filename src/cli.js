@@ -12,6 +12,8 @@ import { analyseDemo, listPlayers, readDemo } from './parse.js';
 import { isSkipped, matchPaths, readPlan, recordTarget, reelTarget, renderTarget, setSkip } from './record/render.js';
 import { buildFragMovie } from './fragmovie.js';
 import { beatsFile, findSong, songBeats, songsIn } from './music.js';
+import { LOOKS, cubeFor, previewLook, resolveLook } from './record/look.js';
+import { run } from './record/reel.js';
 import { cameraTag, checkCameraChoices, planCameras } from './record/camera.js';
 import { HlaeLink } from './record/hlaeLink.js';
 import { hlaeArgs, writeAgent } from './record/launcher.js';
@@ -46,6 +48,10 @@ const HELP = `cs2-reel: fetch your CS2 demos and work out which moments to clip
             [--min-score N] [--title TEXT] [--out file.mp4] [--music NAME]
           the recorded highlights of all matches in one video; build (default) saves the
           best for last
+  look [NAME | file.cube] [--preview clip.mp4] [--out FILE]
+          the reel's color grade (reel.look: ${Object.keys(LOOKS).join(', ')}, or a .cube LUT):
+          --preview writes a before/after picture of a clip (or a picture);
+          otherwise it saves the look as a .cube LUT for Premiere, Resolve or OBS
   beats [song | folder] [--force]     find the beats of a song, or every song in the music
                                       folder (needs Python with librosa); cached per song
   hlae-command                        print the HLAE command line, to start CS2 yourself
@@ -130,6 +136,8 @@ async function main() {
       music: { type: 'string' },
       force: { type: 'boolean' },
       undo: { type: 'boolean' },
+      preview: { type: 'string' },
+      at: { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
   });
@@ -199,6 +207,22 @@ async function main() {
         plan = readPlan(matchPaths(arg, cfg).clipsPath, cfg);
       }
       printHighlights(plan, { all: values.all, minScore: cfg.highlights.minScore, ...listCameras(plan, cfg) });
+      return;
+    }
+
+    case 'look': {
+      const reel = { ...cfg.reel, ...(arg ? { look: arg } : {}) };
+      const look = resolveLook(reel);
+      if (!look) throw new Error('reel.look is off in config.json: name one, e.g. "look fragmovie".');
+      if (values.preview) {
+        const out = values.out ?? `look-${path.basename(look.name, '.cube')}.png`;
+        console.log(`before | after: ${await previewLook(reel, values.preview, out, { at: Number(values.at ?? 1), run })}`);
+      } else {
+        const out = values.out ?? `${path.basename(look.name, '.cube')}${look.file ? '-blended' : ''}.cube`;
+        fs.writeFileSync(out, cubeFor(reel));
+        console.log(`${look.name} at ${Math.round((reel.lookStrength ?? 1) * 100)}% → ${path.resolve(out)}` +
+          (look.file ? '' : ` (the LUT only: vignette and sharpening are separate filters in the reel)`));
+      }
       return;
     }
 

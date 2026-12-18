@@ -259,6 +259,43 @@ smooth slow motion, `record.fps` must be at least `reel.fps / slowMotionSpeed` (
 Clips recorded at 60 fps get no blur, and their slow motion repeats frames (the reel step warns).
 Re-record them to get both.
 
+## The look (color grade)
+
+Every clip gets a color grade right after it's scaled, so labels and beat flashes stay clean on
+top. `reel.look` picks it:
+
+- `"fragmovie"` (default): denser midtones, more contrast and color, teal shadows, warm highlights,
+  darker corners and a little sharpening. CS2 maps are bright and flat, so this gives them weight.
+- `"clean"`: the same contrast and color, without the tint.
+- `"cold"`: blue shadows, steel highlights, less color.
+- a `.cube` file: a LUT of your own (from a LUT pack, or exported from Resolve or Premiere).
+- `false`: no grade.
+
+```json
+"reel": { "look": "fragmovie", "lookStrength": 1, "vignette": null, "sharpen": null }
+```
+
+`lookStrength` (0 to 1) blends the look with the original, so 0.6 is a lighter version of any look,
+your own LUTs included. `vignette` (0 to 1) and `sharpen` (an unsharp amount, around 0.3 to 0.8)
+override the look's own; a `.cube` of your own gets neither unless you set them.
+
+The looks are real LUTs: a small color function (`src/record/look.js`) is baked into a 33×33×33
+`.cube` that ffmpeg's `lut3d` applies. To see one on your footage, or use it elsewhere:
+
+```bash
+node src/cli.js look --preview matches/<match id>/recording/clip_03.mp4 --at 4
+```
+
+```bash
+node src/cli.js look cold --out cold.cube
+```
+
+The first writes a before/after picture (`--at` is the second of the clip to show). The second
+saves the look as a `.cube` for Premiere, DaVinci Resolve or OBS. The vignette and sharpening
+aren't part of the exported `.cube`: a LUT can't hold them, since they depend on where a pixel is,
+not its color. The grade adds about 12 ms per 1080p frame on four cores, about a minute for a
+75 s reel, and less with more cores.
+
 ## Camera moves
 
 Highlight clips (see Highlights) get camera moves while they are recorded. The camera is moved by

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { blendFrames, effectsGraph, slowRanges } from './effects.js';
+import { cubeFor, lookFilters } from './look.js';
 import { flashFilters, planSync, syncInfo, trimRanges } from '../music.js';
 
 const dropsIn = (beats, offset, length) => (beats.drops ?? []).filter((t) => t - offset > 0 && t - offset < length).length;
@@ -15,7 +16,7 @@ const FONT_CANDIDATES = [
   '/System/Library/Fonts/Supplemental/Arial Bold.ttf',
 ];
 
-function run(bin, args, { cwd, stderr = false } = {}) {
+export function run(bin, args, { cwd, stderr = false } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(bin, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
@@ -140,6 +141,10 @@ export async function buildVideo({ title, segments, workDir, out, reel, effects,
     const videoEnc = ['-c:v', 'libx264', '-preset', reel.preset, '-crf', String(reel.crf), '-pix_fmt', 'yuv420p', '-r', String(fps), '-an'];
     const audioEnc = ['-c:a', 'pcm_s16le', '-ar', '48000', '-ac', '2', '-vn'];
     const fit = fitFilter(reel);
+    // the color grade, right after scaling: labels and flashes on top stay ungraded
+    const cube = cubeFor(reel);
+    if (cube) fs.writeFileSync(path.join(workDir, 'look.cube'), cube);
+    const look = cube ? lookFilters(reel, 'look.cube') : [];
     const parts = [];
 
     const withTitle = Boolean(reel.titleCard && text && title?.length);
@@ -201,7 +206,7 @@ export async function buildVideo({ title, segments, workDir, out, reel, effects,
       const notes = [ranges.length && `${ranges.length} slow-motion moment(s)`, synced && `kill on the ${synced.kind === 'phrase' ? 'phrase start' : synced.kind} at ${synced.kill.toFixed(2)}s`].filter(Boolean);
       log(`video: part ${n}/${segments.length} (${d.toFixed(1)}s${notes.length ? `, ${notes.join(', ')}` : ''})`);
 
-      const vf = [fit, `tpad=stop_mode=clone:stop_duration=${(1 + hold / fps).toFixed(3)}`];
+      const vf = [fit, ...look, `tpad=stop_mode=clone:stop_duration=${(1 + hold / fps).toFixed(3)}`];
       if (reel.labels && text && segment.label) {
         const name = `label_${n}.txt`;
         fs.writeFileSync(path.join(workDir, name), segment.label);

@@ -19,7 +19,7 @@ async function reelOf4by3Clip(stretch) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cs2reel-reel-'));
   // 4:3, solid red: anything black in the output is padding
   execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=c=red:s=320x240:r=30:d=1', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', path.join(tmp, 'clip_01.mp4')]);
-  const reel = { ...loadConfig('none.json').reel, width: 640, height: 360, fps: 30, preset: 'ultrafast', titleCard: false, labels: false, fadeSeconds: 0, stretch };
+  const reel = { ...loadConfig('none.json').reel, width: 640, height: 360, fps: 30, preset: 'ultrafast', titleCard: false, labels: false, fadeSeconds: 0, stretch, look: false };
   const plan = { player: { name: 'x' }, map: 'de_x', summary: {}, clips: [{ index: 1, round: 1, kills: [{}], tags: [] }] };
   const recording = { clips: [{ index: 1, video: 'clip_01.mp4', audio: null }] };
   const out = path.join(tmp, 'reel.mp4');
@@ -64,7 +64,7 @@ test('reel leaves out clips marked "skip" and clips whose video is missing', asy
     for (const [i, c] of Object.entries(colors)) {
       execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', `color=c=${c}:s=160x90:r=30:d=1`, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', path.join(tmp, `clip_0${i}.mp4`)]);
     }
-    const reel = { ...loadConfig('none.json').reel, width: 160, height: 90, fps: 30, preset: 'ultrafast', titleCard: false, labels: false, fadeSeconds: 0, endHoldSeconds: 0, endFadeSeconds: 0 };
+    const reel = { ...loadConfig('none.json').reel, width: 160, height: 90, fps: 30, preset: 'ultrafast', titleCard: false, labels: false, fadeSeconds: 0, endHoldSeconds: 0, endFadeSeconds: 0, look: false };
     const clip = (index, o = {}) => ({ index, round: index, kills: [{}], tags: [], ...o });
     const plan = { player: { name: 'x' }, map: 'de_x', summary: {}, clips: [clip(1), clip(2, { skip: true }), clip(3), clip(4)] };
     const recording = { clips: [1, 2, 3, 4].map((index) => ({ index, video: `clip_0${index}.mp4`, audio: index === 4 ? 'clip_04.wav' : null })) };

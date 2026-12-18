@@ -83,6 +83,10 @@ const DEFAULTS = {
     fontFile: '',
     keepWork: false,
     stretch: false, // fill the frame instead of adding black bars (4:3 recordings → stretched 16:9)
+    look: 'fragmovie', // color grade: 'fragmovie', 'clean', 'cold', a .cube LUT file, or false
+    lookStrength: 1, // 0 to 1: how much of the look
+    vignette: null, // 0 to 1: darker corners (null: the look's own)
+    sharpen: null, // unsharp amount, 0 = none (null: the look's own)
     loudness: -14, // LUFS of the finished sound (YouTube's level); null leaves the mix as it is
     truePeak: -1, // dB: a limiter keeps peaks under this, so nothing clips
     endHoldSeconds: 1, // the last frame holds this long at the very end...
