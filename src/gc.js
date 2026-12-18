@@ -28,8 +28,11 @@ async function ask(question) {
 }
 
 export class GameCoordinator {
-  constructor({ bot, dataDir }) {
+  /** @param opts.ask (question) => Promise<string>: how to ask for a Steam Guard code (default: the terminal) */
+  constructor({ bot, dataDir }, { ask: askFn = ask, log = console.log } = {}) {
     this.bot = bot;
+    this.ask = askFn;
+    this.log = log;
     this.tokenFile = path.join(dataDir, 'bot-refresh-token.txt');
     this.user = new SteamUser({ autoRelogin: true });
     this.csgo = new GlobalOffensive(this.user);
@@ -44,9 +47,9 @@ export class GameCoordinator {
       fs.writeFileSync(this.tokenFile, token, { mode: 0o600 });
     });
     this.user.on('steamGuard', async (domain, callback, lastCodeWrong) => {
-      if (lastCodeWrong) console.log('That Steam Guard code was wrong.');
+      if (lastCodeWrong) this.log('That Steam Guard code was wrong.');
       const where = domain ? `the email sent to ${domain}` : 'your Steam Mobile app';
-      callback(await ask(`Steam Guard code for the bot (from ${where}): `));
+      callback(await this.ask(`Steam Guard code for the bot (from ${where}): `));
     });
 
     const loggedOn = new Promise((resolve, reject) => {

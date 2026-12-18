@@ -5,9 +5,8 @@ import { parseArgs } from 'node:util';
 import { loadConfig, requireFields } from './config.js';
 import { State } from './state.js';
 import { decodeShareCode, isShareCode } from './sharecode.js';
-import { getNewShareCodes } from './steamApi.js';
-import { GameCoordinator } from './gc.js';
 import { processShareCode } from './pipeline.js';
+import { lazyGc as makeLazyGc, pollNewMatches } from './poll.js';
 import { analyseDemo, listPlayers, readDemo } from './parse.js';
 import { isSkipped, matchPaths, readPlan, recordTarget, reelTarget, renderTarget, setSkip } from './record/render.js';
 import { buildFragMovie } from './fragmovie.js';
@@ -56,6 +55,8 @@ const HELP = `cs2-reel: fetch your CS2 demos and work out which moments to clip
   beats [song | folder] [--force]     find the beats of a song, or every song in the music
                                       folder (needs Python with librosa); cached per song
   hlae-command                        print the HLAE command line, to start CS2 yourself
+  ui [--port N]                       the web interface on http://127.0.0.1:4317: matches,
+                                      a job queue with live logs, the beat timeline, frag movies
 
   cleanup [match ids…] [--older-than 30d] [--clips | --all] [--dry-run] [--yes]
           default: delete demos of matches that have a reel, plus leftovers from failed
@@ -72,37 +73,16 @@ Settings come from config.json (see config.example.json) or environment variable
 let gc = null;
 function lazyGc(cfg) {
   // Only log the bot in when a demo actually has to be looked up.
-  return {
-    getMatchInfo: (parts) => {
-      gc ??= new GameCoordinator(cfg);
-      return gc.getMatchInfo(parts);
-    },
-  };
+  gc ??= makeLazyGc(cfg);
+  return gc;
 }
 
 async function poll(cfg, state, { render = cfg.autoRender, link } = {}) {
-  requireFields(cfg, ['steamId', 'steamApiKey', 'authCode']);
-  const firstRun = !state.lastShareCode;
-  const known = state.lastShareCode ?? cfg.lastShareCode;
-  if (!isShareCode(known)) throw new Error('Set lastShareCode in config.json to the share code of one of your recent matches.');
-
-  const codes = await getNewShareCodes(cfg, known);
-  if (firstRun) codes.unshift(known); // the configured match counts too
-  if (!codes.length) {
-    console.log(`${new Date().toLocaleTimeString()} no new matches`);
-    return;
-  }
-
-  console.log(`${codes.length} match(es) to process`);
-  for (const code of codes) {
-    let matchId = null;
-    try {
-      ({ matchId } = await processShareCode(code, { cfg, state, gc: lazyGc(cfg) }));
-    } catch (err) {
-      console.error(`  failed: ${err.message} (retry with: fetch ${code})`);
-    }
-    state.lastShareCode = code;
-    if (render && matchId) {
+  await pollNewMatches(cfg, state, {
+    gc: lazyGc(cfg),
+    logError: console.error,
+    onMatch: async (matchId) => {
+      if (!render) return;
       try {
         const reel = await renderTarget(matchId, cfg, { link });
         state.updateMatch(matchId, { status: 'rendered', reel: reel.file });
@@ -110,8 +90,8 @@ async function poll(cfg, state, { render = cfg.autoRender, link } = {}) {
         state.updateMatch(matchId, { status: 'render-failed', error: err.message });
         console.error(`  render failed: ${err.message} (retry with: render ${matchId})`);
       }
-    }
-  }
+    },
+  });
 }
 
 async function main() {
@@ -139,6 +119,7 @@ async function main() {
       undo: { type: 'boolean' },
       preview: { type: 'string' },
       at: { type: 'string' },
+      port: { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
   });
@@ -275,7 +256,8 @@ async function main() {
     case 'render': {
       need(arg, 'render <match id | clips.json> [more…]');
       // the song first: a missing song or a beat-detection problem shows before any recording
-      const music = resolveMusic(values.music, cfg);
+      // (without --music each match uses its timeline's song, or music.file: checked per match)
+      const music = values.music === undefined ? undefined : resolveMusic(values.music, cfg);
       await eachMatch([arg, ...moreArgs], cfg, async (target, link) => {
         const { file } = await renderTarget(target, cfg, { onlyHighlights: values.best, music, link });
         console.log(`done: ${file}`);
@@ -323,6 +305,17 @@ async function main() {
       const quote = (a) => (/[\s"]/.test(a) ? `"${a.replaceAll('"', '\\"')}"` : a);
       console.log([cfg.record.hlaePath, ...hlaeArgs(cfg.record, { agentPath })].map(quote).join(' '));
       console.log('\nThen run record/render: they use the open game instead of starting another.');
+      return;
+    }
+
+    case 'ui': {
+      const { createServer, DEFAULT_PORT } = await import('./web/server.js');
+      const port = Number(values.port ?? cfg.web?.port ?? DEFAULT_PORT);
+      const ui = createServer({ port });
+      const url = await ui.listen();
+      console.log(`cs2-reel is running at ${url} (Ctrl+C to stop)`);
+      await new Promise((resolve) => process.once('SIGINT', resolve));
+      await ui.close();
       return;
     }
 

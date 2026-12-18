@@ -372,3 +372,102 @@ test('tools/beats.py finds the beats, bars and drop of a song', { skip: !hasLibr
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// ---------- pins: moments fixed onto beats by hand (the timeline) ----------
+test('a pin puts a kill on the beat it names, even a plain beat', () => {
+  const b = beats();
+  // left alone the kill at 7 s would go to the phrase start at 6.25; pinned, it goes to 6.75
+  const plan = planSync([seg({ duration: 9, kills: [7], keyKill: 7, pin: { at: 7, beat: 6.75 } })], b, { music: music(), fps: FPS });
+  const [s] = plan.segments;
+  assert.equal(s.synced.beat, 6.75);
+  assert.equal(s.synced.pinned, true);
+  assert.equal(s.synced.kind, 'beat');
+  assert.ok(Math.abs(s.synced.kill - 6.75) < 1 / FPS, `kill at ${s.synced.kill}`);
+  assert.deepEqual(plan.pins, [{ segment: 0, beat: 6.75, kept: true }]);
+});
+
+test('reach: how far a moment can move, from trimming everything before it to nothing', () => {
+  const b = beats();
+  // kill at 7 s: at most 2 s (maxTrimSeconds) comes off the start, so it can land from 5 to 7
+  const plan = planSync([seg({ duration: 9, kills: [7], keyKill: 7 })], b, { music: music(), fps: FPS, reach: true });
+  assert.deepEqual(plan.segments[0].reach, [{ at: 7, ranges: [[5, 7]] }]);
+  // a pin out of reach is left out and said so; the clip is planned as if it weren't there
+  const out = planSync([seg({ duration: 9, kills: [7], keyKill: 7, pin: { at: 7, beat: 3.25 } })], b, { music: music(), fps: FPS });
+  assert.equal(out.pins[0].kept, false);
+  assert.notEqual(out.segments[0].synced?.pinned, true);
+});
+
+test('pins are fixed: the clips around them only reach what keeps them in place', () => {
+  const b = beats();
+  const segments = [
+    seg({ duration: 8, kills: [5], keyKill: 5 }),
+    seg({ duration: 8, kills: [5], keyKill: 5, pin: { at: 5, beat: 11.25 } }), // 13 s untrimmed
+    seg({ duration: 8, kills: [5], keyKill: 5 }),
+  ];
+  const plan = planSync(segments, b, { music: music(), fps: FPS, reach: true });
+  assert.equal(plan.pins[0].kept, true);
+  const s1 = plan.segments[1];
+  assert.equal(s1.synced.beat, 11.25);
+  assert.ok(Math.abs(s1.synced.kill - 11.25) < 1 / FPS);
+  // 1.75 s has to come off before the pin: the first clip can only give the rest of its slack
+  const [[lo0, hi0]] = plan.segments[0].reach[0].ranges;
+  assert.ok(lo0 >= 3 - 1e-6 && hi0 <= 5 + 1e-6, `${lo0}-${hi0}`);
+  // the third clip can't move before the pin, nor gain more than its own and the pinned clip's slack
+  const [[lo2, hi2]] = plan.segments[2].reach[0].ranges;
+  assert.ok(lo2 > 11.25 && hi2 <= 21 - 1.75 + 1e-6, `${lo2}-${hi2}`);
+  // the pinned clip's own reach ignores its pin, so it can be dragged anywhere the others allow
+  const [[lo1, hi1]] = plan.segments[1].reach[0].ranges;
+  assert.ok(lo1 <= 11.25 && hi1 >= 11.25, `${lo1}-${hi1}`);
+});
+
+test('two pins in the wrong order: the later one is dropped, not the earlier', () => {
+  const b = beats();
+  const segments = [
+    seg({ duration: 8, kills: [5], keyKill: 5, pin: { at: 5, beat: 4.25 } }),
+    seg({ duration: 8, kills: [5], keyKill: 5, pin: { at: 5, beat: 3.25 } }),
+  ];
+  const plan = planSync(segments, b, { music: music(), fps: FPS });
+  assert.deepEqual(plan.pins.map((p) => p.kept), [true, false]);
+});
+
+test('a pin decides where the song starts, and a drop still finds another kill', () => {
+  const b = beats();
+  // three clips; the drop at 30.25 s; pin the last clip's kill to the beat at 40.75 s
+  const segments = [
+    seg({ duration: 8, kills: [5], keyKill: 5, score: 20 }),
+    seg({ duration: 8, kills: [5], keyKill: 5, score: 5 }),
+    seg({ duration: 8, kills: [5], keyKill: 5, score: 5, pin: { at: 5, beat: 40.75 } }),
+  ];
+  const plan = planSync(segments, b, { music: music({ startOnDownbeat: true }), fps: FPS });
+  assert.equal(plan.pins[0].kept, true);
+  const s2 = plan.segments[2];
+  assert.equal(s2.synced.beat, 40.75);
+  assert.ok(Math.abs(s2.synced.kill + plan.offset - 40.75) < 1 / FPS, 'the kill is on the pinned beat in the song');
+  assert.ok(plan.segments.slice(0, 2).every((s) => !s.synced?.pinned));
+});
+
+test('a pin can hold a moment that is not a kill', () => {
+  const b = beats();
+  const plan = planSync([seg({ duration: 9, kills: [7], keyKill: 7, pin: { at: 5.5, beat: 4.25 } })], b, { music: music(), fps: FPS, reach: true });
+  const [s] = plan.segments;
+  assert.equal(s.synced.at, 5.5);
+  assert.ok(Math.abs(s.synced.kill - 4.25) < 1 / FPS);
+  // 1.5 s of lead before the pinned moment is kept, like before a kill
+  assert.ok(s.trimStart <= 5.5 - 1.5 + 1e-6);
+  assert.deepEqual(s.reach.map((r) => r.at), [5.5, 7]);
+});
+
+test('reach with the song free to start on any bar: a first pin can go far, later ones less', () => {
+  const b = beats();
+  const segments = [seg({ duration: 8, kills: [5], keyKill: 5 }), seg({ duration: 8, kills: [5], keyKill: 5 })];
+  const free = planSync(segments, b, { music: music({ startOnDownbeat: true }), fps: FPS, reach: true });
+  const span = (r) => r.ranges.reduce((s, [a, z]) => s + z - a, 0);
+  assert.ok(span(free.segments[1].reach[0]) > 60, 'the song can start on any bar, so most of it is in reach');
+  // pinned: the other clip's reach is what keeps that pin, whatever bar the song starts on
+  const pinned = planSync([segments[0], { ...segments[1], pin: { at: 5, beat: 40.25 } }], b, { music: music({ startOnDownbeat: true }), fps: FPS, reach: true });
+  assert.equal(pinned.pins[0].kept, true);
+  const r = pinned.segments[0].reach[0];
+  // its kill is 8 s before the pinned one untrimmed; 2 s of its tail and 2 s of the pinned clip's
+  // start can go, so it lands 4 to 8 s before the pin, wherever the song starts
+  assert.deepEqual(r.ranges, [[32.25, 36.25]]);
+});

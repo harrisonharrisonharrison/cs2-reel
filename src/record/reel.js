@@ -65,7 +65,7 @@ export function cinematicGraph({ duration: D, cut: X, keepStart = 1, keepEnd = 1
   return { graph: [...v, ...au], crossfade: f };
 }
 
-async function durationOf(ffprobe, file) {
+export async function durationOf(ffprobe, file) {
   const out = await run(ffprobe, ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nw=1:nk=1', file]);
   const d = parseFloat(out);
   if (!Number.isFinite(d)) throw new Error(`Could not read the length of ${file}`);
@@ -144,6 +144,33 @@ function drawText(file, { size, y, box = true }) {
 }
 
 /**
+ * Plans a video before any of it is made: every part's length, and the music sync (music.js
+ * planSync) with the title card's length in front. buildVideo makes exactly this plan; the web
+ * interface's timeline shows it.
+ * @param text whether there's a font to draw text with (default: look for one)
+ * @param durations optional (file) => seconds, instead of asking ffprobe (cached by the caller)
+ */
+export async function planVideo({ title, segments, reel, effects, music = null, text, durations, reach = false }) {
+  const { fps } = reel;
+  text ??= Boolean(findFont(reel.fontFile)) && (reel.labels || reel.titleCard);
+  const withTitle = Boolean(reel.titleCard && text && title?.length);
+  const speed = effects?.slowMotionSpeed ?? 0.25;
+  const clips = [];
+  for (const segment of segments) {
+    const src = await (durations ?? ((f) => durationOf(reel.ffprobePath, f)))(segment.video);
+    const slow = (segment.slow ?? [])
+      .map((r) => ({ start: Math.min(r.start, src), end: Math.min(r.end, src) }))
+      .filter((r) => r.end > r.start);
+    if (segment.cinematic) clips.push({ duration: src, slow: [], kills: [], syncKills: [], keyKill: null, score: 0, cinematic: segment.cinematic });
+    else clips.push({ duration: src, slow, ...(segment.sync ?? { kills: [], keyKill: null }) });
+  }
+  const settings = { ...music?.settings, sync: Boolean(music && music.settings?.sync !== false) };
+  const startAt = withTitle ? reel.titleSeconds : 0;
+  const sync = planSync(clips, music?.beats ?? { beats: [] }, { music: settings, fps, speed, startAt, reach });
+  return { withTitle, speed, clips, sync, startAt };
+}
+
+/**
  * Builds one video from a title card (optional) and segments.
  * @param title lines for the title card, or null for none
  * @param segments [{video, audio|null, label|null, slow?: [{start, end}], captureFps?, sync?}] with absolute
@@ -180,21 +207,10 @@ export async function buildVideo({ title, segments, workDir, out, reel, effects,
     const look = cube ? lookFilters(reel, 'look.cube') : [];
     const parts = [];
 
-    const withTitle = Boolean(reel.titleCard && text && title?.length);
-    const speed = effects?.slowMotionSpeed ?? 0.25;
-
-    // every clip's length first: the music sync plans the whole video before any of it is made
-    const clips = [];
-    for (const segment of segments) {
-      const src = await durationOf(reel.ffprobePath, segment.video);
-      const slow = (segment.slow ?? [])
-        .map((r) => ({ start: Math.min(r.start, src), end: Math.min(r.end, src) }))
-        .filter((r) => r.end > r.start);
-      if (segment.cinematic) clips.push({ duration: src, slow: [], kills: [], syncKills: [], keyKill: null, score: 0, cinematic: segment.cinematic });
-      else clips.push({ duration: src, slow, ...(segment.sync ?? { kills: [], keyKill: null }) });
+    const { withTitle, speed, clips, sync } = await planVideo({ title, segments, reel, effects, music, text });
+    for (const p of sync.pins.filter((x) => !x.kept)) {
+      log(`music: the pin on clip #${segments[p.segment].index} (at ${p.beat.toFixed(2)}s in the song) can't be reached with the other pins: left out`);
     }
-    const settings = { ...music?.settings, sync: Boolean(music && music.settings?.sync !== false) };
-    const sync = planSync(clips, music?.beats ?? { beats: [] }, { music: settings, fps, speed, startAt: withTitle ? reel.titleSeconds : 0 });
 
     // the whole video fades in from black (title card or first clip), sound included
     const startFade = Math.max(0, reel.startFadeSeconds ?? 0);
@@ -242,7 +258,7 @@ export async function buildVideo({ title, segments, workDir, out, reel, effects,
       const hold = last ? Math.max(0, Math.round((reel.endHoldSeconds ?? 0) * fps)) : 0;
       const d = (frames + hold) / fps;
       const { fadeIn, fadeOut } = partFades(i, segment, d);
-      const notes = [ranges.length && `${ranges.length} slow-motion moment(s)`, synced && `kill on the ${synced.kind === 'phrase' ? 'phrase start' : synced.kind} at ${synced.kill.toFixed(2)}s`].filter(Boolean);
+      const notes = [ranges.length && `${ranges.length} slow-motion moment(s)`, synced && `${synced.pinned ? 'pinned ' : ''}kill on the ${synced.kind === 'phrase' ? 'phrase start' : synced.kind} at ${synced.kill.toFixed(2)}s`].filter(Boolean);
       log(`video: part ${n}/${segments.length} (${d.toFixed(1)}s${notes.length ? `, ${notes.join(', ')}` : ''})`);
 
       const vf = [fit, ...look, `tpad=stop_mode=clone:stop_duration=${(1 + hold / fps).toFixed(3)}`];
@@ -349,7 +365,7 @@ export async function buildVideo({ title, segments, workDir, out, reel, effects,
  * marked "skip" in clips.json and the ones whose video file is gone.
  * @returns {segments, skipped: number[], missing: number[], noSound: number[]} (clip indexes)
  */
-export function reelSegments(plan, recording, recordingDir, { onlyHighlights = false, effects, highlights } = {}) {
+export function reelSegments(plan, recording, recordingDir, { onlyHighlights = false, effects, highlights, pins = [] } = {}) {
   const skipped = [];
   const missing = [];
   const noSound = [];
@@ -373,10 +389,21 @@ export function reelSegments(plan, recording, recordingDir, { onlyHighlights = f
         label: clip ? clipLabel(clip) : null,
         captureFps: recording.fps,
         slow,
-        sync: syncInfo(clip, { startedAtTick: rec.startedAtTick, tickRate: plan.tickRate, camera: rec.camera, slow }),
+        sync: { ...syncInfo(clip, { startedAtTick: rec.startedAtTick, tickRate: plan.tickRate, camera: rec.camera, slow }), ...pinFor(rec, clip, plan, pins) },
       };
     });
   return { segments, skipped, missing, noSound };
+}
+
+/**
+ * A clip's pin from the timeline ({clip, tick, beat}: a demo tick of the clip pinned onto a song
+ * time) as the music sync wants it: {pin: {at, beat}}, at in seconds of the recording.
+ */
+export function pinFor(rec, clip, plan, pins = []) {
+  const p = pins.find((x) => x.clip === rec.index);
+  if (!p || !Number.isFinite(p.tick) || !Number.isFinite(p.beat)) return {};
+  const at = (p.tick - (rec.startedAtTick ?? clip?.startTick ?? 0)) / (plan.tickRate ?? 64);
+  return at >= 0 ? { pin: { at, beat: p.beat } } : {};
 }
 
 /** Puts the cinematics around their clips, and says which were used and which weren't. */
@@ -393,8 +420,9 @@ export function addCinematics(segments, found, reel, log, opts) {
  * @param plan clips.json
  * @param recording recording.json (paths relative to recordingDir)
  */
-export async function buildReel(plan, recording, { recordingDir, cinematicsDir = null, out, reel, effects, highlights, music = null, log = console.log, onlyHighlights = false }) {
-  const { segments, skipped, missing, noSound } = reelSegments(plan, recording, recordingDir, { onlyHighlights, effects, highlights });
+export async function buildReel(plan, recording, { recordingDir, cinematicsDir = null, out, reel, effects, highlights, music = null, log = console.log, onlyHighlights = false, pins = [] }) {
+  const { segments, skipped, missing, noSound } = reelSegments(plan, recording, recordingDir, { onlyHighlights, effects, highlights, pins });
+  if (pins.length && music) log(`music: ${pins.length} pin(s) from the timeline`);
   const list = (xs) => `#${xs.join(', #')}`;
   if (skipped.length) log(`leaving out ${skipped.length} clip(s) marked "skip" in clips.json: ${list(skipped)}`);
   if (missing.length) log(`leaving out ${missing.length} clip(s) whose video is missing from ${recordingDir}: ${list(missing)} (record the match again to get them back)`);

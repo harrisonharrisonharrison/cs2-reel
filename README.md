@@ -56,6 +56,65 @@ Output goes to `data/matches/<matchId>/`: `match.dem` and `clips.json`. `data/st
 share code seen and the status of each match. Each step is skipped when its output already exists, so a failed
 match can be retried with `fetch`.
 
+## Web interface
+
+```bash
+npm run ui                         # or: node src/cli.js ui [--port 4317]
+```
+
+Then open http://127.0.0.1:4317. It runs the same functions as the commands below, from a browser:
+
+- **Matches:** every match in `data/matches` with where it stands (downloaded, ready to record, part
+  recorded, recorded, rendered, failed and why), its kills, highlights, recorded clips and size on
+  disk. **Fetch new matches** does what `poll` does; a share code in the box does what `fetch` does.
+  If the bot needs a Steam Guard code, the page asks for it.
+- **Jobs:** record, render and build-reel jobs go into one queue and run one at a time (recording
+  takes over the game, rendering takes every core). Tick several matches to queue them all at once,
+  with "highlights only" for `--best` and a song for `--music` (shift-click ticks a range). The panel
+  on the right shows each job's log as it runs, with how far it is and the recorder's estimate of
+  the time left (also in the tab's title); a job that's still waiting can be cancelled.
+- **A match's page:** the reel in a player, each recorded clip, the clips with their scores and
+  why, and a skip box per clip (the same as `skip`).
+- **Delete:** the demo, the recordings, the reel or the whole match, each after a dialog that lists
+  the files and how much space they free. Nothing is deleted while a job for that match is queued
+  or running.
+- **Frag movie:** the options of `fragmovie`, and the frag movies built so far in a player.
+- **Beat timeline:** a match's reel laid over a song, exactly as `reel` will cut it (see below).
+
+### The beat timeline
+
+The song's waveform runs along the top with its beats, bars, phrase starts (P1, P2…) and drops;
+the reel's clips sit below it where they'll play, each kill a marker. A dashed line runs from every
+kill the planner put on a beat up to that beat (red for a drop, amber for a phrase start), and the
+faint ghost either side of a clip is the dead time trimmed off to get it there.
+
+**Pinning.** Drag a kill onto a beat to pin it there (drag a clip by its body to move its key kill).
+While you drag, the parts of the song the kill can reach are lit, and it snaps to the beats inside
+them. A pin is a fixed sync: the planner keeps every pinned kill exactly on its beat, chooses where
+the song starts so they all hold, and plans the drops, phrase starts and cuts around them. Hover a
+kill to see where it can reach with the pins as they are; double-click (or right-click) a pin to
+remove it. Pins are saved per match in `data/matches/<id>/timeline.json`, with the song.
+
+What a pin can reach follows the same rules as the automatic sync: a kill only moves by trimming dead
+time (at most `maxTrimSeconds` off either end of a clip, keeping `minLeadSeconds` before the first
+kill and `minTailSeconds` after the last), so it can reach as far as the trimmable time between it
+and the pins either side allows, at any bar the song could start on (with `startOnDownbeat`; without
+it the song starts at `offsetSeconds` exactly). A pin that can no longer be reached, say after
+re-recording, is shown in red and left out of the reel; the others still hold.
+
+`reel` and `render` (from the page or the CLI) use the match's timeline: its song unless `--music`
+names another, and its pins with that song. With another song the pins are left out (the log says
+so), since they were placed on the first song's beats. Playing the timeline plays the song from where
+the reel starts; click on the song to jump.
+
+The server only listens on 127.0.0.1, and only answers requests addressed to it by that name. It
+never serves `config.json`, and the Steam API key, auth code and bot password (and the bot's saved
+login) are blanked out of every log line and error it shows. Edits to `config.json` apply to the
+next job without restarting it.
+
+To try it without any matches of your own: `node test/helpers/fixture.js /tmp/fixture` makes a data
+folder with made-up matches and recordings, then `CS2_REEL_CONFIG=/tmp/fixture/config.json npm run ui`.
+
 ## clips.json
 
 ```jsonc
