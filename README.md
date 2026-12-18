@@ -84,6 +84,20 @@ How clips are built (change these under `clip` in the config):
 - Tags: `2K`/`3K`/`4K`/`ACE` (your kills that round), `HS` (every kill in the clip a headshot), `NOSCOPE`, `WALLBANG`, `SMOKE`.
 - You can add `"camera"` to a clip to choose its camera moves (see Camera moves).
 
+**Leaving a clip out.** Add `"skip": true` to a clip, or let the `skip` command do it:
+
+```bash
+node src/cli.js skip 3230642215713767580 4 7
+```
+
+A skipped clip stays in clips.json (and its recording stays on disk), but `record` doesn't record
+it, and `reel`, `render` and `fragmovie` leave it out. `highlights` still lists it, marked ✗
+`[skipped]`. `skip <match> 4 --undo` puts it back; run `reel` again afterwards. `skip` has to be
+`true` or `false` without quotes: `"true"` is refused rather than quietly ignored.
+
+**Missing files.** `reel` also leaves out any clip whose video file is gone (say, deleted by hand),
+and says which. A clip whose `.wav` is gone goes in without game sound.
+
 ## Recording the reel (Windows)
 
 Recording plays the demo in CS2 and captures it with [HLAE](https://www.advancedfx.org/), which

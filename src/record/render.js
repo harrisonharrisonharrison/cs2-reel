@@ -26,17 +26,59 @@ export function matchPaths(target, cfg) {
   throw new Error(`"${target}" is neither a match id in ${path.join(cfg.dataDir, 'matches')} nor a clips.json file.`);
 }
 
+/** A clip marked "skip": true in clips.json: kept there, but never recorded or put in a video. */
+export const isSkipped = (clip) => clip?.skip === true;
+
+function checkSkips(raw, clipsPath) {
+  for (const c of raw.clips ?? []) {
+    if ('skip' in c && typeof c.skip !== 'boolean') {
+      throw new Error(`clip #${c.index} in ${clipsPath}: "skip" must be true or false (without quotes), not ${JSON.stringify(c.skip)}.`);
+    }
+  }
+}
+
 /** clips.json, scored with the current highlights settings. */
 export function readPlan(clipsPath, cfg) {
-  const plan = rescorePlan(JSON.parse(fs.readFileSync(clipsPath, 'utf8')), cfg?.highlights);
+  const raw = JSON.parse(fs.readFileSync(clipsPath, 'utf8'));
+  checkSkips(raw, clipsPath);
+  const plan = rescorePlan(raw, cfg?.highlights);
   plan.demo = path.resolve(path.dirname(clipsPath), plan.demo);
   return plan;
 }
 
-export async function recordTarget(target, cfg, { onlyHighlights = false, ...opts } = {}) {
+/**
+ * Marks clips (by their index) as skipped in clips.json, or clears the mark (skip = false).
+ * Everything else in the file stays as it is.
+ * @returns {changed: number[], unknown: number[]}
+ */
+export function setSkip(target, cfg, indices, skip = true) {
+  const { clipsPath } = matchPaths(target, cfg);
+  const raw = JSON.parse(fs.readFileSync(clipsPath, 'utf8'));
+  const changed = [];
+  const unknown = [];
+  for (const index of indices) {
+    const clip = raw.clips.find((c) => c.index === index);
+    if (!clip) unknown.push(index);
+    else if (isSkipped(clip) !== skip) {
+      if (skip) clip.skip = true;
+      else delete clip.skip;
+      changed.push(index);
+    }
+  }
+  if (changed.length) fs.writeFileSync(clipsPath, `${JSON.stringify(raw, null, 2)}\n`);
+  return { changed, unknown, clipsPath };
+}
+
+export async function recordTarget(target, cfg, { onlyHighlights = false, log = console.log, ...opts } = {}) {
   const { clipsPath, recordingDir } = matchPaths(target, cfg);
   const plan = readPlan(clipsPath, cfg);
   if (!plan.clips.length) throw new Error('This match has no kills to record.');
+  const skipped = plan.clips.filter(isSkipped);
+  if (skipped.length) {
+    plan.clips = plan.clips.filter((c) => !isSkipped(c));
+    log(`not recording ${skipped.length} clip(s) marked "skip" in clips.json: #${skipped.map((c) => c.index).join(', #')}`);
+    if (!plan.clips.length) throw new Error('Every clip of this match is marked "skip" in clips.json.');
+  }
   if (onlyHighlights) {
     plan.clips = plan.clips.filter((c) => c.highlight);
     if (!plan.clips.length) throw new Error('This match has no highlights to record (see "highlights" for its scores).');
@@ -45,7 +87,7 @@ export async function recordTarget(target, cfg, { onlyHighlights = false, ...opt
     const again = plan.shareCode ? ` Run "fetch ${plan.shareCode}" to download it again (works while Valve still has it).` : '';
     throw new Error(`The demo ${plan.demo} is gone (deleted after the reel was built?).${again}`);
   }
-  return recordMatch(plan, { cfg, outDir: recordingDir, ...opts });
+  return recordMatch(plan, { cfg, outDir: recordingDir, log, ...opts });
 }
 
 export async function reelTarget(target, cfg, { log = console.log, onlyHighlights = false, music } = {}) {

@@ -263,22 +263,38 @@ export async function buildVideo({ title, segments, workDir, out, reel, effects,
   }
 }
 
-/** The recorded clips of one match (only the highlights with onlyHighlights). */
+/**
+ * The recorded clips of one match (only the highlights with onlyHighlights), leaving out the ones
+ * marked "skip" in clips.json and the ones whose video file is gone.
+ * @returns {segments, skipped: number[], missing: number[], noSound: number[]} (clip indexes)
+ */
 export function reelSegments(plan, recording, recordingDir, { onlyHighlights = false, effects, highlights } = {}) {
-  return recording.clips
+  const skipped = [];
+  const missing = [];
+  const noSound = [];
+  const segments = recording.clips
     .map((rec) => ({ rec, clip: plan.clips.find((c) => c.index === rec.index) }))
     .filter(({ clip }) => !onlyHighlights || clip?.highlight)
+    .filter(({ rec, clip }) => {
+      if (clip?.skip === true) skipped.push(rec.index);
+      else if (!rec.video || !fs.existsSync(path.resolve(recordingDir, rec.video))) missing.push(rec.index);
+      else return true;
+      return false;
+    })
     .map(({ rec, clip }) => {
       const slow = slowRanges(clip, { startedAtTick: rec.startedAtTick, tickRate: plan.tickRate, effects, highlights, camera: rec.camera });
+      const audio = rec.audio ? path.resolve(recordingDir, rec.audio) : null;
+      if (rec.audio && !fs.existsSync(audio)) noSound.push(rec.index);
       return {
         video: path.resolve(recordingDir, rec.video),
-        audio: rec.audio ? path.resolve(recordingDir, rec.audio) : null,
+        audio: audio && fs.existsSync(audio) ? audio : null,
         label: clip ? clipLabel(clip) : null,
         captureFps: recording.fps,
         slow,
         sync: syncInfo(clip, { startedAtTick: rec.startedAtTick, tickRate: plan.tickRate, camera: rec.camera, slow }),
       };
     });
+  return { segments, skipped, missing, noSound };
 }
 
 /**
@@ -286,8 +302,13 @@ export function reelSegments(plan, recording, recordingDir, { onlyHighlights = f
  * @param recording recording.json (paths relative to recordingDir)
  */
 export async function buildReel(plan, recording, { recordingDir, out, reel, effects, highlights, music = null, log = console.log, onlyHighlights = false }) {
-  const segments = reelSegments(plan, recording, recordingDir, { onlyHighlights, effects, highlights });
+  const { segments, skipped, missing, noSound } = reelSegments(plan, recording, recordingDir, { onlyHighlights, effects, highlights });
+  const list = (xs) => `#${xs.join(', #')}`;
+  if (skipped.length) log(`leaving out ${skipped.length} clip(s) marked "skip" in clips.json: ${list(skipped)}`);
+  if (missing.length) log(`leaving out ${missing.length} clip(s) whose video is missing from ${recordingDir}: ${list(missing)} (record the match again to get them back)`);
+  if (noSound.length) log(`${noSound.length} clip(s) have no game sound (the .wav is missing): ${list(noSound)}`);
   if (!segments.length) {
+    if (skipped.length || missing.length) throw new Error('Nothing left to put in the reel: every recorded clip is skipped or missing.');
     throw new Error(onlyHighlights ? 'None of the recorded clips is a highlight.' : 'Nothing to put in the reel: no clips were recorded.');
   }
   return buildVideo({ title: titleLines(plan), segments, workDir: path.join(recordingDir, 'reel-work'), out, reel, effects, music, log });

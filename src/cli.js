@@ -9,7 +9,7 @@ import { getNewShareCodes } from './steamApi.js';
 import { GameCoordinator } from './gc.js';
 import { processShareCode } from './pipeline.js';
 import { analyseDemo, listPlayers, readDemo } from './parse.js';
-import { matchPaths, readPlan, recordTarget, reelTarget, renderTarget } from './record/render.js';
+import { isSkipped, matchPaths, readPlan, recordTarget, reelTarget, renderTarget, setSkip } from './record/render.js';
 import { buildFragMovie } from './fragmovie.js';
 import { beatsFile, findSong, songBeats, songsIn } from './music.js';
 import { cameraTag, checkCameraChoices, planCameras } from './record/camera.js';
@@ -39,6 +39,9 @@ const HELP = `cs2-reel: fetch your CS2 demos and work out which moments to clip
   highlights <match id | x.clips.json | demo.dem> [--steamid ID] [--all]
           rank a match's clips by score, with why, and the camera moves each gets [cam: …];
           --all lists clips below the bar too. Choose moves with "camera" in clips.json
+  skip <match id | x.clips.json> <clip #…> [--undo]
+          leave clips out of record, reel and fragmovie without deleting them ("skip": true
+          in clips.json); --undo puts them back
   fragmovie [match ids…] [--top N] [--order build|date|score] [--since 30d]
             [--min-score N] [--title TEXT] [--out file.mp4] [--music NAME]
           the recorded highlights of all matches in one video; build (default) saves the
@@ -126,6 +129,7 @@ async function main() {
       title: { type: 'string' },
       music: { type: 'string' },
       force: { type: 'boolean' },
+      undo: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
   });
@@ -195,6 +199,19 @@ async function main() {
         plan = readPlan(matchPaths(arg, cfg).clipsPath, cfg);
       }
       printHighlights(plan, { all: values.all, minScore: cfg.highlights.minScore, ...listCameras(plan, cfg) });
+      return;
+    }
+
+    case 'skip': {
+      need(arg, 'skip <match id | clips.json> <clip #…> [--undo]');
+      const indices = moreArgs.map((a) => Number(String(a).replace(/^#/, '')));
+      if (!indices.length || indices.some((n) => !Number.isInteger(n))) throw new Error('Usage: skip <match id | clips.json> <clip #…> [--undo] (clip numbers as "highlights" shows them)');
+      const { changed, unknown, clipsPath } = setSkip(arg, cfg, indices, !values.undo);
+      if (unknown.length) console.error(`no clip #${unknown.join(', #')} in ${clipsPath}`);
+      console.log(changed.length
+        ? `${values.undo ? 'put back' : 'skipping'}: clip #${changed.join(', #')} (${clipsPath})`
+        : `nothing to change: ${values.undo ? 'not skipped' : 'already skipped'}`);
+      if (!values.undo && changed.length) console.log('Run reel (or fragmovie) again to leave them out; skip --undo puts them back.');
       return;
     }
 
@@ -317,11 +334,14 @@ function listCameras(plan, cfg) {
 function printHighlights(plan, { all, minScore, cameras = new Map(), cameraNote }) {
   const ranked = [...plan.clips].sort((a, b) => b.score - a.score || a.index - b.index);
   const shown = all ? ranked : ranked.filter((c) => c.highlight);
-  console.log(`${plan.player.name} on ${plan.map}: ${plan.summary.highlights} highlight clip(s) of ${plan.clips.length} (bar: ${minScore} points)\n`);
+  const skipped = plan.clips.filter(isSkipped).length;
+  console.log(`${plan.player.name} on ${plan.map}: ${plan.summary.highlights} highlight clip(s) of ${plan.clips.length} (bar: ${minScore} points)` +
+    `${skipped ? `, ${skipped} skipped (✗)` : ''}\n`);
   for (const c of shown) {
-    const mark = c.highlight ? '★' : ' ';
-    const cam = cameraNote ? '' : cameraTag(c, cameras.get(c.index));
-    console.log(`${mark} ${String(c.score).padStart(3)}  clip ${c.index}, round ${c.round}  ${c.tags.join(' ')}${cam ? `  ${cam}` : ''}`);
+    const mark = isSkipped(c) ? '✗' : c.highlight ? '★' : ' ';
+    const cam = cameraNote || isSkipped(c) ? '' : cameraTag(c, cameras.get(c.index));
+    const skip = isSkipped(c) ? '  [skipped]' : '';
+    console.log(`${mark} ${String(c.score).padStart(3)}  clip ${c.index}, round ${c.round}  ${c.tags.join(' ')}${cam ? `  ${cam}` : ''}${skip}`);
     const why = c.reasons.map((r) => `${r.points > 0 ? '+' : ''}${r.points} ${r.why}`).join(', ');
     console.log(`        ${why}${c.highlightReason ? `  (in: ${c.highlightReason})` : ''}`);
   }

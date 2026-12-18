@@ -59,6 +59,20 @@ test('collects recorded highlights and notes the unrecorded ones', () => {
   }
 });
 
+test('clips marked "skip" stay out of the frag movie, recorded or not', async () => {
+  const { setSkip } = await import('../src/record/render.js');
+  const f = fixture();
+  try {
+    setSkip('A', f.cfg, [1]);
+    setSkip('B', f.cfg, [2]);
+    const { items, notRecorded } = collectHighlights(f.cfg);
+    assert.deepEqual(items.map((it) => `${it.matchId}:${it.clip.index}`).sort(), ['A:2', 'B:1']);
+    assert.deepEqual(notRecorded, [], 'a skipped clip is not "missing a recording"');
+  } finally {
+    f.done();
+  }
+});
+
 test('ordering saves the best for last, and --top keeps rounds whole', () => {
   const f = fixture();
   try {

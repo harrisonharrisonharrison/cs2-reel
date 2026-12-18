@@ -1,7 +1,7 @@
 // A frag movie: the highlight clips of every recorded match in one video.
 import fs from 'node:fs';
 import path from 'node:path';
-import { readPlan } from './record/render.js';
+import { isSkipped, readPlan } from './record/render.js';
 import { buildVideo, clipLabel } from './record/reel.js';
 import { slowRanges } from './record/effects.js';
 import { resolveMusic, syncInfo } from './music.js';
@@ -35,7 +35,7 @@ export function collectHighlights(cfg, { sinceMs, matchIds, minScore, now = Date
 
     const recordingDir = path.join(dir, 'recording');
     const recording = readJson(path.join(recordingDir, 'recording.json'));
-    for (const clip of plan.clips.filter((c) => c.highlight)) {
+    for (const clip of plan.clips.filter((c) => c.highlight && !isSkipped(c))) {
       const rec = recording?.clips.find((r) => r.index === clip.index);
       const video = rec && path.join(recordingDir, rec.video);
       if (!video || !fs.existsSync(video)) {
