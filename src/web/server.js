@@ -17,11 +17,12 @@ import { lazyGc, pollNewMatches } from '../poll.js';
 import { recordTarget, reelTarget, renderTarget, setSkip } from '../record/render.js';
 import { buildFragMovie } from '../fragmovie.js';
 import { parseAge } from '../cleanup.js';
-import { DEFAULT_MUSIC, findSong, resolveMusic, songBeatsAsync, songsIn } from '../music.js';
+import { DEFAULT_MUSIC, findSong, songBeatsAsync, songsIn } from '../music.js';
 import { HlaeLink } from '../record/hlaeLink.js';
 import { JobQueue, redactor } from './jobs.js';
 import { applyDelete, deletePlan, isMatchId, listFragMovies, listMatches, matchDir, matchSummary } from './library.js';
 import { timelineRoutes } from './timeline.js';
+import { readTimeline } from '../timeline.js';
 
 export const WEB_DIR = fileURLToPath(new URL('../../web/', import.meta.url));
 export const DEFAULT_PORT = 4317;
@@ -96,13 +97,17 @@ export function createServer({ loadCfg = () => loadConfig(), port = DEFAULT_PORT
     });
   }
 
-  /** The song for a video, its beats found without blocking the server. */
-  async function musicFor(name, cfg, log) {
+  /**
+   * Finds a song's beats without blocking the server (Python can take a minute), so the reel step
+   * after it reads them from the cache. name: the job's song; undefined falls back to the match's
+   * timeline song, then music.file.
+   */
+  async function warmBeats(name, cfg, log, matchId) {
     const music = { ...DEFAULT_MUSIC, ...cfg.music };
-    const wanted = name ?? music.file;
-    if (!wanted || wanted === 'none') return null;
+    const fromTimeline = matchId ? readTimeline(path.join(matchDir(cfg, matchId), 'clips.json')).song : null;
+    const wanted = name ?? fromTimeline ?? music.file;
+    if (!wanted || wanted === 'none') return;
     await songBeatsAsync(findSong(wanted, music), { music, ffmpegPath: cfg.reel.ffmpegPath, log });
-    return resolveMusic(wanted, cfg, { log });
   }
 
   const runners = {
@@ -136,10 +141,10 @@ export function createServer({ loadCfg = () => loadConfig(), port = DEFAULT_PORT
     async render(job, { log }) {
       const cfg = loadCfg();
       const { matchId, best } = job.params;
-      const music = await musicFor(job.params.music, cfg, log);
+      await warmBeats(job.params.music, cfg, log, matchId);
       const state = new State(cfg.dataDir);
       try {
-        const r = await renderTarget(matchId, cfg, { onlyHighlights: best, music, link: await gameLink(cfg), log, ...(await timeline.pinsFor(matchId, cfg, music, log)) });
+        const r = await renderTarget(matchId, cfg, { onlyHighlights: best, music: job.params.music, link: await gameLink(cfg), log });
         state.updateMatch(matchId, { status: 'rendered', reel: r.file });
         return { file: path.relative(cfg.dataDir, r.file), seconds: r.seconds, music: r.music && { synced: r.music.synced, drops: r.music.drops } };
       } catch (err) {
@@ -150,8 +155,8 @@ export function createServer({ loadCfg = () => loadConfig(), port = DEFAULT_PORT
     async reel(job, { log }) {
       const cfg = loadCfg();
       const { matchId, best } = job.params;
-      const music = await musicFor(job.params.music, cfg, log);
-      const r = await reelTarget(matchId, cfg, { onlyHighlights: best, music, log, ...(await timeline.pinsFor(matchId, cfg, music, log)) });
+      await warmBeats(job.params.music, cfg, log, matchId);
+      const r = await reelTarget(matchId, cfg, { onlyHighlights: best, music: job.params.music, log });
       return { file: path.relative(cfg.dataDir, r.file), seconds: r.seconds, music: r.music && { synced: r.music.synced, drops: r.music.drops } };
     },
     async fragmovie(job, { log }) {
@@ -164,7 +169,7 @@ export function createServer({ loadCfg = () => loadConfig(), port = DEFAULT_PORT
         sinceMs: p.since ? parseAge(p.since) : undefined,
         minScore: p.minScore,
         title: p.title || undefined,
-        music: await musicFor(p.music, cfg, log),
+        music: await warmBeats(p.music, cfg, log).then(() => p.music),
         log,
       });
       return { file: path.relative(cfg.dataDir, r.file), name: path.basename(r.file), seconds: r.seconds, clips: r.clips };
@@ -464,7 +469,7 @@ export function createServer({ loadCfg = () => loadConfig(), port = DEFAULT_PORT
       }
     }
 
-    if (what === 'songs' && m === 'GET') return timeline.songs(req, res, { cfg, json, name: id });
+    if (what === 'songs' && m === 'GET') return timeline.songs(req, res, { cfg, json, name: id, sub: action });
 
     throw new HttpError(404, 'Not found');
   }

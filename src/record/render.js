@@ -5,6 +5,7 @@ import { buildReel } from './reel.js';
 import { cleanupAfterReel } from '../cleanup.js';
 import { rescorePlan } from '../highlights.js';
 import { resolveMusic } from '../music.js';
+import { readTimeline, sameSong } from '../timeline.js';
 
 /**
  * Where a match's files live. `target` is a match id from data/matches, or a clips.json path
@@ -91,22 +92,41 @@ export async function recordTarget(target, cfg, { onlyHighlights = false, log = 
   return recordMatch(plan, { cfg, outDir: recordingDir, log, ...opts });
 }
 
-export async function reelTarget(target, cfg, { log = console.log, onlyHighlights = false, music } = {}) {
+/**
+ * The song for a match's reel, and the timeline's pins if they're for that song: --music (`music`)
+ * first, then the song saved with the match's timeline, then music.file.
+ * @returns {music, pins}
+ */
+export function musicAndPins(clipsPath, cfg, music, { log = console.log } = {}) {
+  const timeline = readTimeline(clipsPath);
+  const song = typeof music === 'object' ? music : resolveMusic(music ?? timeline.song ?? undefined, cfg, { log });
+  if (!song || !timeline.pins.length) return { music: song, pins: [] };
+  if (!sameSong(song.song, timeline.song)) {
+    log(`music: the timeline's ${timeline.pins.length} pin(s) are for ${timeline.song}, not ${path.basename(song.song)}: left out`);
+    return { music: song, pins: [] };
+  }
+  return { music: song, pins: timeline.pins };
+}
+
+/** @param pins moments pinned onto beats ([{clip, tick, beat}]); default: the match's timeline.json */
+export async function reelTarget(target, cfg, { log = console.log, onlyHighlights = false, music, pins } = {}) {
   const paths = matchPaths(target, cfg);
   const { clipsPath, recordingDir, reelPath, cinematicsDir } = paths;
   const manifest = path.join(recordingDir, 'recording.json');
   if (!fs.existsSync(manifest)) throw new Error(`No recording yet for ${target}: run "record ${target}" first.`);
   const recording = JSON.parse(fs.readFileSync(manifest, 'utf8'));
   const out = onlyHighlights ? reelPath.replace(/\.mp4$/, '-best.mp4') : reelPath;
-  const song = typeof music === 'object' ? music : resolveMusic(music, cfg, { log });
-  const result = await buildReel(readPlan(clipsPath, cfg), recording, { recordingDir, cinematicsDir, out, reel: cfg.reel, effects: cfg.effects, highlights: cfg.highlights, music: song, log, onlyHighlights });
+  const chosen = musicAndPins(clipsPath, cfg, music, { log });
+  const song = chosen.music;
+  pins = song ? pins ?? chosen.pins : [];
+  const result = await buildReel(readPlan(clipsPath, cfg), recording, { recordingDir, cinematicsDir, out, reel: cfg.reel, effects: cfg.effects, highlights: cfg.highlights, music: song, log, onlyHighlights, pins });
   await cleanupAfterReel(paths, cfg, { log });
   return result;
 }
 
 export async function renderTarget(target, cfg, opts = {}) {
   // the song first: a missing song or a beat-detection problem shows before a long recording
-  const music = typeof opts.music === 'object' ? opts.music : resolveMusic(opts.music, cfg, { log: opts.log });
+  const { music, pins } = musicAndPins(matchPaths(target, cfg).clipsPath, cfg, opts.music, { log: opts.log });
   await recordTarget(target, cfg, { ...opts, music: undefined });
-  return reelTarget(target, cfg, { ...opts, music });
+  return reelTarget(target, cfg, { ...opts, music, pins: opts.pins ?? pins });
 }

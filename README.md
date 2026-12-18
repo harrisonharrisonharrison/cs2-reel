@@ -78,6 +78,33 @@ Then open http://127.0.0.1:4317. It runs the same functions as the commands belo
   the files and how much space they free. Nothing is deleted while a job for that match is queued
   or running.
 - **Frag movie:** the options of `fragmovie`, and the frag movies built so far in a player.
+- **Beat timeline:** a match's reel laid over a song, exactly as `reel` will cut it (see below).
+
+### The beat timeline
+
+The song's waveform runs along the top with its beats, bars, phrase starts (P1, P2…) and drops;
+the reel's clips sit below it where they'll play, each kill a marker. A dashed line runs from every
+kill the planner put on a beat up to that beat (red for a drop, amber for a phrase start), and the
+faint ghost either side of a clip is the dead time trimmed off to get it there.
+
+**Pinning.** Drag a kill onto a beat to pin it there (drag a clip by its body to move its key kill).
+While you drag, the parts of the song the kill can reach are lit, and it snaps to the beats inside
+them. A pin is a fixed sync: the planner keeps every pinned kill exactly on its beat, chooses where
+the song starts so they all hold, and plans the drops, phrase starts and cuts around them. Hover a
+kill to see where it can reach with the pins as they are; double-click (or right-click) a pin to
+remove it. Pins are saved per match in `data/matches/<id>/timeline.json`, with the song.
+
+What a pin can reach follows the same rules as the automatic sync: a kill only moves by trimming dead
+time (at most `maxTrimSeconds` off either end of a clip, keeping `minLeadSeconds` before the first
+kill and `minTailSeconds` after the last), so it can reach as far as the trimmable time between it
+and the pins either side allows, at any bar the song could start on (with `startOnDownbeat`; without
+it the song starts at `offsetSeconds` exactly). A pin that can no longer be reached, say after
+re-recording, is shown in red and left out of the reel; the others still hold.
+
+`reel` and `render` (from the page or the CLI) use the match's timeline: its song unless `--music`
+names another, and its pins with that song. With another song the pins are left out (the log says
+so), since they were placed on the first song's beats. Playing the timeline plays the song from where
+the reel starts; click on the song to jump.
 
 The server only listens on 127.0.0.1, and only answers requests addressed to it by that name. It
 never serves `config.json`, and the Steam API key, auth code and bot password (and the bot's saved

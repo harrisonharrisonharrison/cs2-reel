@@ -256,7 +256,8 @@ async function main() {
     case 'render': {
       need(arg, 'render <match id | clips.json> [more…]');
       // the song first: a missing song or a beat-detection problem shows before any recording
-      const music = resolveMusic(values.music, cfg);
+      // (without --music each match uses its timeline's song, or music.file: checked per match)
+      const music = values.music === undefined ? undefined : resolveMusic(values.music, cfg);
       await eachMatch([arg, ...moreArgs], cfg, async (target, link) => {
         const { file } = await renderTarget(target, cfg, { onlyHighlights: values.best, music, link });
         console.log(`done: ${file}`);

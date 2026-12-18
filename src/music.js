@@ -268,39 +268,52 @@ export function songOffset(beats, music, startAt) {
   return first === undefined ? base : first - startAt;
 }
 
+/** A pin's moment, if it's a usable time inside the clip (seconds of its recording). */
+const pinAt = (seg) => (seg.pin && Number.isFinite(seg.pin.at) && seg.pin.at >= 0 && seg.pin.at <= seg.duration ? seg.pin.at : null);
+
+/**
+ * What one clip can give up, and where the kills that may land fall with nothing trimmed, for a
+ * clip starting at reel time `at`. A pinned moment (seg.pin.at) is kept like a kill: nothing
+ * around it is trimmed away, and it is the clip's only candidate (pinCand).
+ */
+function oneClipFacts(seg, m, speed, at) {
+  if (seg.cinematic) {
+    // a cinematic: no kills, and everything between its kept start and end may be cut out
+    const c = seg.cinematic;
+    const cut = Math.min(c.maxCut ?? Infinity, Math.max(0, seg.duration - (c.keepStart ?? 1) - (c.keepEnd ?? 1)));
+    return { slow: [], length: seg.duration, startSlack: 0, endSlack: cut, score: 0, first: null, start: at, cands: [], eligible: false, pinCand: null };
+  }
+  const slow = seg.slow ?? [];
+  const K = seg.keyKill ?? null;
+  const times = [...new Set(seg.syncKills ?? (K == null ? [] : [K]))].sort((a, b) => a - b);
+  const pinned = pinAt(seg);
+  const length = outLength(seg.duration, slow, speed);
+  // never trim into the lead-up of the clip's first kill (or pinned moment), or into a slow-motion moment
+  const first = Math.min(seg.kills?.[0] ?? Infinity, times[0] ?? Infinity, pinned ?? Infinity);
+  const firstSlow = Math.min(first, ...slow.map((r) => r.start));
+  const startSlack = first === Infinity || seg.protectStart ? 0 : Math.max(0, Math.min(first - m.minLeadSeconds, firstSlow, m.maxTrimSeconds));
+  const lastKill = Math.max(seg.kills?.length ? seg.kills.at(-1) : 0, times.at(-1) ?? 0, pinned ?? 0);
+  const lastSlowEnd = Math.max(0, ...slow.map((r) => r.end));
+  const keep = Math.max(lastKill + m.minTailSeconds, lastSlowEnd);
+  const endSlack = seg.protectEnd ? 0 : Math.max(0, Math.min(m.maxTrimSeconds, seg.duration - keep));
+  return {
+    slow, length, startSlack, endSlack, score: seg.score ?? 0,
+    first: first === Infinity ? null : first,
+    start: at, // reel time, nothing trimmed
+    // the kills that may land on a beat, with their reel time when nothing is trimmed
+    cands: times.map((t) => ({ t, reel: at + outBetween(0, t, slow, speed), bonus: t === K ? KEY_BONUS : 0 })),
+    // a pinned clip never takes a drop or phrase of its own: its pin decides where it lands
+    eligible: pinned === null && times.length > 0 && (seg.score ?? 0) >= m.minScore,
+    pinCand: pinned === null ? null : { t: pinned, reel: at + outBetween(0, pinned, slow, speed), bonus: 0 },
+  };
+}
+
 /** What each clip can give up, and where the kills that may land fall with nothing trimmed. */
 function clipFacts(segments, m, speed, startAt) {
   let at = startAt;
   return segments.map((seg) => {
-    if (seg.cinematic) {
-      // a cinematic: no kills, and everything between its kept start and end may be cut out
-      const c = seg.cinematic;
-      const cut = Math.min(c.maxCut ?? Infinity, Math.max(0, seg.duration - (c.keepStart ?? 1) - (c.keepEnd ?? 1)));
-      const f = { slow: [], length: seg.duration, startSlack: 0, endSlack: cut, score: 0, first: null, start: at, cands: [], eligible: false };
-      at += seg.duration;
-      return f;
-    }
-    const slow = seg.slow ?? [];
-    const K = seg.keyKill ?? null;
-    const times = [...new Set(seg.syncKills ?? (K == null ? [] : [K]))].sort((a, b) => a - b);
-    const length = outLength(seg.duration, slow, speed);
-    // never trim into the lead-up of the clip's first kill, or into a slow-motion moment
-    const first = Math.min(seg.kills?.[0] ?? Infinity, times[0] ?? Infinity);
-    const firstSlow = Math.min(first, ...slow.map((r) => r.start));
-    const startSlack = first === Infinity || seg.protectStart ? 0 : Math.max(0, Math.min(first - m.minLeadSeconds, firstSlow, m.maxTrimSeconds));
-    const lastKill = Math.max(seg.kills?.length ? seg.kills.at(-1) : 0, times.at(-1) ?? 0);
-    const lastSlowEnd = Math.max(0, ...slow.map((r) => r.end));
-    const keep = Math.max(lastKill + m.minTailSeconds, lastSlowEnd);
-    const endSlack = seg.protectEnd ? 0 : Math.max(0, Math.min(m.maxTrimSeconds, seg.duration - keep));
-    const f = {
-      slow, length, startSlack, endSlack, score: seg.score ?? 0,
-      first: first === Infinity ? null : first,
-      start: at, // reel time, nothing trimmed
-      // the kills that may land on a beat, with their reel time when nothing is trimmed
-      cands: times.map((t) => ({ t, reel: at + outBetween(0, t, slow, speed), bonus: t === K ? KEY_BONUS : 0 })),
-      eligible: times.length > 0 && (seg.score ?? 0) >= m.minScore,
-    };
-    at += length;
+    const f = oneClipFacts(seg, m, speed, at);
+    at += f.length;
     return f;
   });
 }
@@ -316,21 +329,70 @@ function slackBetween(facts, p, a) {
   return total;
 }
 
-/** The best clip for each drop at this song offset (greedy, in song order), and what it's worth. */
-function anchorsAt(offset, facts, drops, { startAt, maxScore }) {
+/**
+ * The pins that can be kept at this song offset, in clip order: each pinned moment must land on
+ * its beat by trimming only what lies between it and the pin before (and after the title card).
+ * A pin that can't is left out (and reported), so the others still hold.
+ * @returns {ok: [{i, R, c, time}], bad: [{i, beat}]} (R: reel time of the pinned beat)
+ */
+function resolvePins(offset, facts, pins, { startAt }) {
+  const ok = [];
+  const bad = [];
+  let prev = null;
+  let compressed = 0;
+  let lastR = -Infinity;
+  for (const p of pins) {
+    const R = p.beat - offset;
+    const c = facts[p.i].pinCand;
+    const need = c.reel - compressed - R;
+    if (R < startAt - 1e-9 || R <= lastR + 1e-3 || need < -1e-6 || need > slackBetween(facts, prev, p.i) + 1e-6) {
+      bad.push(p);
+      continue;
+    }
+    ok.push({ i: p.i, R, c, time: p.beat });
+    compressed = c.reel - R;
+    prev = p.i;
+    lastR = R;
+  }
+  return { ok, bad };
+}
+
+/**
+ * The best clip for each drop at this song offset (greedy, in song order), and what it's worth.
+ * Pins (from resolvePins) are fixed anchors: a drop only goes where every later pin stays in reach.
+ */
+function anchorsAt(offset, facts, drops, { startAt, maxScore, pins = [] }) {
   const anchors = new Map();
   let compressed = 0;
   let prev = null;
   let value = 0;
+  let pi = 0;
+  const pinned = new Set(pins.map((p) => p.i));
+  const passPins = (upTo) => {
+    while (pi < pins.length && pins[pi].R <= upTo + 1e-9) {
+      const p = pins[pi++];
+      anchors.set(p.i, { R: p.R, time: p.time, c: p.c, pinned: true });
+      compressed = p.c.reel - p.R;
+      prev = p.i;
+    }
+  };
   for (const d of drops) {
     const R = d.time - offset; // reel time of the drop
     if (R < startAt + 0.5) continue;
+    passPins(R);
+    if (pins.some((p) => Math.abs(p.R - R) < 1e-3)) continue; // a pin is on this drop already
+    const next = pins[pi];
     let best = null;
-    for (let a = prev === null ? 0 : prev + 1; a < facts.length; a++) {
-      if (!facts[a].eligible) continue;
+    for (let a = prev === null ? 0 : prev + 1; a < (next ? next.i : facts.length); a++) {
+      if (!facts[a].eligible || pinned.has(a)) continue;
       for (const c of facts[a].cands) {
         const need = c.reel - compressed - R;
         if (need < -1e-9 || need > slackBetween(facts, prev, a) + 1e-9) continue;
+        if (next) {
+          // the next pin must still be reachable from here
+          const left = next.c.reel - (compressed + Math.max(0, need)) - next.R;
+          if (left < -1e-9 || left > slackBetween(facts, a, next.i) + 1e-9) continue;
+        }
         const v = (2 + 2 * d.strength) * (0.5 + facts[a].score / maxScore) - 0.3 * need + c.bonus;
         if (!best || v > best.v) best = { a, c, need: Math.max(0, need), v };
       }
@@ -341,7 +403,75 @@ function anchorsAt(offset, facts, drops, { startAt, maxScore }) {
     prev = best.a;
     value += best.v;
   }
+  passPins(Infinity);
   return { anchors, value };
+}
+
+/**
+ * Where a moment `t` of clip i could be pinned at song offset `offset` (reel times lo to hi), given
+ * the other pins: as early as trimming everything trimmable since the pin before allows, as late as
+ * trimming nothing, and never so that the next pin falls out of reach. Null if nowhere.
+ */
+function reachAt(segments, facts, i, t, okPins, { m, speed, offset, startAt, songEnd }) {
+  const prev = okPins.filter((p) => p.i < i).at(-1) ?? null;
+  const next = okPins.find((p) => p.i > i) ?? null;
+  const F = facts.slice();
+  F[i] = oneClipFacts({ ...segments[i], pin: { at: t } }, m, speed, facts[i].start);
+  const c = F[i].pinCand;
+  const before = prev ? prev.c.reel - prev.R : 0; // trimmed up to the pin before (it's fixed)
+  let lo = Math.max(startAt, c.reel - before - slackBetween(F, prev?.i ?? null, i));
+  let hi = c.reel - before;
+  if (prev) lo = Math.max(lo, prev.R + 1e-3);
+  if (next) {
+    const upTo = next.c.reel - next.R;
+    lo = Math.max(lo, c.reel - upTo);
+    hi = Math.min(hi, c.reel - upTo + slackBetween(F, i, next.i), next.R - 1e-3);
+  }
+  hi = Math.min(hi, songEnd - offset);
+  return lo > hi + 1e-9 ? null : [lo, hi];
+}
+
+/** Sorted, overlapping or touching ranges joined. */
+function mergeRanges(ranges) {
+  const out = [];
+  for (const r of [...ranges].sort((a, b) => a[0] - b[0])) {
+    if (out.length && r[0] <= out.at(-1)[1] + 1e-6) out.at(-1)[1] = Math.max(out.at(-1)[1], r[1]);
+    else out.push([...r]);
+  }
+  return out;
+}
+
+/**
+ * Where each moment of each clip could be pinned (song times), with the pins that hold kept where
+ * they are: at every song start that keeps them all (the song may start elsewhere for a new pin).
+ * @returns per segment [{at, ranges: [[lo, hi], …]}] (ranges empty when nothing is in reach)
+ */
+function reachAll(segments, facts, keptPins, starts, opts) {
+  const keepsAll = new Map(); // offset, pins left out → those pins at that offset (or null)
+  const pinsAt = (off, skip) => {
+    const key = `${off}|${skip}`;
+    if (!keepsAll.has(key)) {
+      const want = keptPins.filter((p) => p.i !== skip).map((p) => ({ i: p.i, beat: p.time }));
+      const { ok } = resolvePins(off, facts, want, opts);
+      keepsAll.set(key, ok.length === want.length ? ok : null);
+    }
+    return keepsAll.get(key);
+  };
+  return segments.map((seg, i) => {
+    if (seg.cinematic) return [];
+    const moments = [...new Set([...(seg.kills ?? []), ...(pinAt(seg) === null ? [] : [pinAt(seg)])])].sort((a, b) => a - b);
+    const skip = keptPins.some((p) => p.i === i) ? i : -1;
+    return moments.map((t) => {
+      const ranges = [];
+      for (const off of starts) {
+        const ok = pinsAt(off, skip);
+        if (!ok) continue;
+        const r = reachAt(segments, facts, i, t, ok, { ...opts, offset: off });
+        if (r) ranges.push([r[0] + off, r[1] + off]);
+      }
+      return { at: t, ranges: mergeRanges(ranges).map(([a, b]) => [+a.toFixed(4), +b.toFixed(4)]) };
+    });
+  });
 }
 
 /**
@@ -416,40 +546,54 @@ function alignCuts(plan, facts, beatsReel, startAt) {
 }
 
 /**
- * @param segments [{duration, slow, kills, syncKills, keyKill, score, protectStart, protectEnd}] (seconds of recording)
+ * @param segments [{duration, slow, kills, syncKills, keyKill, score, protectStart, protectEnd, pin?}] (seconds of recording)
+ *        pin: {at, beat}, a moment of the clip (seconds of its recording) pinned onto a beat (song
+ *        time). Pins are fixed syncs: the song's start is chosen so they hold (each one that can't
+ *        is reported in `pins` with kept: false), drops and phrase starts go around them, and a
+ *        pinned clip takes no other sync.
  * @param beats the song's analysis
  * @param startAt reel time where the first clip starts (the title card's length)
- * @returns {offset, segments: [{trimStart, trimEnd, frames, startFrame, synced: {kill, beat, kind, at}|null}], synced, drops}
+ * @param reach also work out, for every kill (and pinned moment), which song times it could be
+ *        pinned to with the other pins kept: segments[i].reach = [{at, ranges: [[lo, hi], …]}]
+ *        (song times; the song may start on another bar for it, so it can be several ranges)
+ * @returns {offset, segments: [{trimStart, trimEnd, frames, startFrame, synced: {kill, beat, kind, at, pinned?}|null}], synced, drops, pins}
  *          (synced.kill: reel time of the kill; synced.at: the kill's time in its recording)
  */
-export function planSync(segments, beats, { music, fps, speed = 0.25, startAt = 0 }) {
+export function planSync(segments, beats, { music, fps, speed = 0.25, startAt = 0, reach: withReach = false }) {
   const m = { ...DEFAULT_MUSIC, ...music };
   const facts = clipFacts(segments, m, speed, startAt);
   const n = facts.length;
   const reelLength = facts.length ? facts.at(-1).start + facts.at(-1).length : startAt;
   const maxScore = Math.max(1, ...facts.map((f) => f.score));
 
-  // 1. Where the song starts: on a bar, chosen so the drops land on the best kills in reach.
+  // 1. Where the song starts: on a bar, chosen so the pins hold and the drops land on the best
+  //    kills in reach.
   let offset = songOffset(beats, m, startAt);
   let anchors = new Map();
   const drops = m.sync && m.dropsFirst !== false ? dropList(beats) : [];
-  if (drops.length && n) {
-    const base = m.offsetSeconds ?? 0;
-    const starts = m.startOnDownbeat
-      ? (beats.downbeats ?? []).filter((b) => b >= base + startAt - 1e-6 && b <= (beats.duration ?? Infinity) - 5).map((b) => b - startAt)
-      : [base];
-    const songPhrases = phraseStarts(beats, drops[0].time, m.phraseBars);
+  const pins = segments.map((seg, i) => (facts[i].pinCand ? { i, beat: Number(seg.pin.beat) } : null)).filter((p) => p && Number.isFinite(p.beat));
+  let pinsOk = [];
+  // where the song may start: on a bar (from offsetSeconds on), or exactly at offsetSeconds
+  const base = m.offsetSeconds ?? 0;
+  const starts = m.startOnDownbeat
+    ? (beats.downbeats ?? []).filter((b) => b >= base + startAt - 1e-6 && b <= (beats.duration ?? Infinity) - 5).map((b) => b - startAt)
+    : [base];
+  if ((drops.length || pins.length) && n) {
+    const songPhrases = drops.length ? phraseStarts(beats, drops[0].time, m.phraseBars) : [];
     const onPhrase = (t) => songPhrases.some((x) => Math.abs(x - t) < 0.05);
-    let best = { value: 0, offset, anchors };
+    // with pins, every start is a candidate (the one keeping the most pins wins); without, only
+    // starts that put a drop on a kill beat the default
+    let best = { value: pins.length ? -Infinity : 0, offset, anchors, pins: [] };
     for (const off of starts) {
-      const { anchors: an, value } = anchorsAt(off, facts, drops, { startAt, maxScore });
-      if (!an.size) continue;
+      const kept = pins.length ? resolvePins(off, facts, pins, { startAt }).ok : [];
+      const { anchors: an, value } = anchorsAt(off, facts, drops, { startAt, maxScore, pins: kept });
+      if (!pins.length && !an.size) continue;
       const songLeft = (beats.duration ?? Infinity) - off;
-      const v = value - 0.01 * (off - (starts[0] ?? 0)) - 0.2 * Math.max(0, reelLength - songLeft) -
-        (m.startOnDownbeat && !onPhrase(off + startAt) ? 0.75 : 0); // the music starts a phrase, if it can
-      if (v > best.value + 1e-9) best = { value: v, offset: off, anchors: an };
+      const v = 1000 * kept.length + value - 0.01 * (off - (starts[0] ?? 0)) - 0.2 * Math.max(0, reelLength - songLeft) -
+        (m.startOnDownbeat && songPhrases.length && !onPhrase(off + startAt) ? 0.75 : 0); // the music starts a phrase, if it can
+      if (v > best.value + 1e-9) best = { value: v, offset: off, anchors: an, pins: kept };
     }
-    ({ offset, anchors } = best);
+    ({ offset, anchors, pins: pinsOk } = best);
   }
 
   // 2. Clip by clip: drops on their kills, and in between a kill on a phrase start where one is in
@@ -457,6 +601,14 @@ export function planSync(segments, beats, { music, fps, speed = 0.25, startAt = 
   //    or else from where the reel's music starts.
   const kindAt = new Map(beatTargets(beats).map((b) => [Math.round(b.time * 1000), b.kind]));
   const phase = drops.length ? drops[0].time : offset + startAt;
+  const phraseSet = new Set(phraseStarts(beats, phase, m.phraseBars).map((t) => Math.round(t * 1000)));
+  /** What a pinned beat is, for the flash and the log: a drop, lift, phrase start, or a beat. */
+  const pinKind = (time) => {
+    const k = kindAt.get(Math.round(time * 1000));
+    if (k === 'drop' || k === 'lift') return k;
+    return phraseSet.has(Math.round(time * 1000)) ? 'phrase' : 'beat';
+  };
+  const failedPins = new Set();
   const targets = phraseStarts(beats, phase, m.phraseBars)
     .map((time) => {
       const k = kindAt.get(Math.round(time * 1000));
@@ -472,11 +624,11 @@ export function planSync(segments, beats, { music, fps, speed = 0.25, startAt = 
     const f = facts[i];
     if (f.startSlack > 0) pool.push({ i, side: 'start', avail: f.startSlack });
     let target = null;
-    if (f.cands.length) {
+    if (f.cands.length || anchors.has(i)) {
       const anchor = anchors.get(i);
       const next = anchorIdx.find((a) => a > i);
       if (anchor) {
-        target = { reel: anchor.R, time: anchor.time, kind: 'drop', c: anchor.c };
+        target = { reel: anchor.R, time: anchor.time, kind: anchor.pinned ? pinKind(anchor.time) : 'drop', c: anchor.c, pinned: Boolean(anchor.pinned) };
       } else if (m.sync && f.eligible) {
         const poolTotal = pool.reduce((s, e) => s + e.avail, 0);
         let best = null;
@@ -487,7 +639,7 @@ export function planSync(segments, beats, { music, fps, speed = 0.25, startAt = 
           let hi = K;
           if (next !== undefined) {
             // whatever this takes, the next drop must still be reachable afterwards
-            const left = facts[next].cands.length ? anchors.get(next).c.reel - compressed - anchors.get(next).R : 0;
+            const left = anchors.get(next).c ? anchors.get(next).c.reel - compressed - anchors.get(next).R : 0;
             lo = Math.max(lo, K - left);
             hi = Math.min(hi, K - (left - slackBetween(facts, i, next)));
             hi = Math.min(hi, anchors.get(next).R - 1e-3); // and before that drop
@@ -513,9 +665,11 @@ export function planSync(segments, beats, { music, fps, speed = 0.25, startAt = 
           entry.avail -= take;
           need -= take;
         }
-        if (need > 1e-6) target = null; // can't happen by construction; stay safe
-        else {
-          plan[i].synced = { kill: target.reel, beat: target.time, kind: target.kind, at: target.c.t };
+        if (need > 1e-6) {
+          if (target.pinned) failedPins.add(i); // can't happen by construction; stay safe
+          target = null;
+        } else {
+          plan[i].synced = { kill: target.reel, beat: target.time, kind: target.kind, at: target.c.t, ...(target.pinned ? { pinned: true } : {}) };
           lastSync = target.reel;
           pool = [];
         }
@@ -566,8 +720,15 @@ export function planSync(segments, beats, { music, fps, speed = 0.25, startAt = 
     p.trimEnd = +Math.max(0, p.trimEnd).toFixed(4);
   }
   const synced = plan.filter((p) => p.synced);
+  const kept = new Set(pinsOk.map((p) => p.i).filter((i) => !failedPins.has(i)));
+  if (withReach) {
+    const opts = { m, speed, startAt, songEnd: beats.duration ?? Infinity };
+    const reach = reachAll(segments, facts, pinsOk.filter((p) => kept.has(p.i)), starts.length ? starts : [offset], opts);
+    for (let i = 0; i < n; i++) plan[i].reach = reach[i];
+  }
   return {
     offset: +offset.toFixed(3), segments: plan, synced: synced.length,
+    pins: pins.map((p) => ({ segment: p.i, beat: p.beat, kept: kept.has(p.i) })),
     drops: synced.filter((p) => p.synced.kind === 'drop').length,
     cuts: cuts.total, cutsOnBeat: cuts.onBeat,
   };

@@ -10,7 +10,7 @@ import { loadConfig } from '../src/config.js';
 import { createServer } from '../src/web/server.js';
 import { JobQueue, redactor } from '../src/web/jobs.js';
 import { stageOf } from '../src/web/library.js';
-import { makeFixture } from './helpers/fixture.js';
+import { fakeBeats, makeFixture } from './helpers/fixture.js';
 
 const RENDERED = '3230642215713767580';
 const PARTIAL = '3230599120476782211';
@@ -284,4 +284,88 @@ test('the queue keeps going after a failure, and cancels queued jobs', async () 
 test('redactor blanks out every secret, longest first', () => {
   const r = redactor(['abcd', 'abcdef', '', undefined, 'xy']);
   assert.equal(r('key=abcdef and abcd and xy'), 'key=‹hidden› and ‹hidden› and xy');
+});
+
+// ---------- the beat timeline ----------
+test('timeline: the reel laid over its song, pins saved and planned as fixed syncs', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cs2reel-tl-'));
+  const fx = makeFixture(dir); // real (tiny) videos: the plan needs their lengths
+  const ui = createServer({ loadCfg: () => loadConfig(fx.config), port: 0 });
+  const base = await ui.listen();
+  const call = async (method, url, body) => {
+    const res = await fetch(base + url, { method, headers: { 'content-type': 'application/json', 'x-cs2-reel': '1' }, body: body && JSON.stringify(body) });
+    return { status: res.status, data: await res.json() };
+  };
+  try {
+    const url = `/api/matches/${RENDERED}/timeline`;
+    assert.equal((await call('GET', url)).data.needs, 'song', 'no song chosen yet, and no music.file');
+    assert.equal((await call('GET', `/api/matches/${PARSED}/timeline`)).data.needs, 'recording');
+
+    const t = (await call('GET', `${url}?song=test-120bpm.wav`)).data;
+    assert.equal(t.song.name, 'test-120bpm.wav');
+    assert.equal(t.segments.length, 6);
+    assert.ok(t.song.beats.length > 50 && t.song.phrases.length > 0);
+    const s4 = t.segments.find((s) => s.index === 4);
+    assert.equal(s4.kills.length, 2);
+    assert.ok(s4.kills.every((k) => Number.isFinite(k.reel)));
+    assert.ok(s4.reach[0].ranges.length > 0, 'the first kill can go somewhere');
+    assert.equal(s4.reach[0].tick, s4.kills[0].tick);
+
+    // pin clip 4's first kill onto a beat in its reach
+    const [lo, hi] = s4.reach[0].ranges[0];
+    const beat = t.song.beats.find((b) => b > lo + 0.3 && b < hi);
+    const saved = await call('PUT', url, { song: 'test-120bpm.wav', pins: [{ clip: 4, tick: s4.kills[0].tick, beat }] });
+    assert.equal(saved.status, 200);
+    assert.deepEqual(saved.data.pins.map((p) => [p.clip, p.kept]), [[4, true]]);
+    const p4 = saved.data.segments.find((s) => s.index === 4);
+    assert.equal(p4.synced.pinned, true);
+    assert.ok(Math.abs(p4.synced.song - beat) < 1 / 30 + 1e-6, `${p4.synced.song} vs ${beat}`);
+    const file = JSON.parse(fs.readFileSync(path.join(fx.dataDir, 'matches', RENDERED, 'timeline.json'), 'utf8'));
+    assert.equal(file.song, 'test-120bpm.wav');
+    assert.deepEqual(file.pins, [{ clip: 4, tick: s4.kills[0].tick, beat }]);
+    // the saved song is now the timeline's default
+    assert.equal((await call('GET', url)).data.song.name, 'test-120bpm.wav');
+    assert.ok((await call('GET', '/api/matches')).data.find((m) => m.id === RENDERED).timeline);
+
+    // bad pins are refused
+    assert.equal((await call('PUT', url, { song: 'test-120bpm.wav', pins: [{ clip: 99, tick: 1, beat: 1 }] })).status, 400);
+    assert.equal((await call('PUT', url, { song: 'test-120bpm.wav', pins: [{ clip: 4, tick: 1, beat: 999 }] })).status, 400);
+    assert.equal((await call('PUT', url, { song: null, pins: [{ clip: 4, tick: 1, beat: 1 }] })).status, 400);
+    assert.equal((await call('PUT', url, { song: '../config.json', pins: [] })).status, 400);
+
+    const peaks = (await call('GET', '/api/songs/test-120bpm.wav/peaks')).data;
+    assert.equal(peaks.rate, 100);
+    assert.ok(peaks.peaks.length >= 3100 && Math.max(...peaks.peaks) === 255);
+  } finally {
+    await ui.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the timeline\'s pins go to the reel with its song, not with another', async () => {
+  const { musicAndPins } = await import('../src/record/render.js');
+  const { writeTimeline, cleanPins, timelinePath } = await import('../src/timeline.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cs2reel-pins-'));
+  try {
+    const fx = makeFixture(dir, { videos: false });
+    const cfg = loadConfig(fx.config);
+    const clipsPath = path.join(fx.dataDir, 'matches', RENDERED, 'clips.json');
+    writeTimeline(clipsPath, { song: 'test-120bpm.wav', pins: [{ clip: 2, tick: 30256, beat: 8.8 }] });
+    const logs = [];
+    const same = musicAndPins(clipsPath, cfg, undefined, { log: (l) => logs.push(l) });
+    assert.match(same.music.song, /test-120bpm\.wav$/, 'no --music: the timeline\'s song');
+    assert.deepEqual(same.pins, [{ clip: 2, tick: 30256, beat: 8.8 }]);
+    assert.deepEqual(musicAndPins(clipsPath, cfg, 'none').pins, [], '--music none: no music, no pins');
+    assert.equal(musicAndPins(clipsPath, cfg, 'none').music, null);
+    fs.copyFileSync(path.join(fx.musicDir, 'test-120bpm.wav'), path.join(fx.musicDir, 'other.wav'));
+    fs.writeFileSync(path.join(fx.musicDir, 'other.beats.json'), JSON.stringify(fakeBeats(path.join(fx.musicDir, 'other.wav'), { duration: 32 })));
+    const other = musicAndPins(clipsPath, cfg, 'other', { log: (l) => logs.push(l) });
+    assert.deepEqual(other.pins, []);
+    assert.ok(logs.some((l) => /pin\(s\) are for test-120bpm\.wav, not other\.wav/.test(l)));
+
+    assert.deepEqual(cleanPins([{ clip: 1, tick: 5, beat: 2 }, { clip: 1, tick: 6, beat: 3 }, { clip: 'x' }, { clip: 0, tick: 1, beat: -1 }]), [{ clip: 1, tick: 6, beat: 3 }]);
+    assert.equal(path.basename(timelinePath('/a/b/match.clips.json')), 'match.timeline.json');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
