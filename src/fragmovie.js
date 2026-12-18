@@ -2,7 +2,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isSkipped, readPlan } from './record/render.js';
-import { buildVideo, clipLabel } from './record/reel.js';
+import { addCinematics, buildVideo, clipLabel } from './record/reel.js';
+import { findCinematics } from './cinematics.js';
 import { slowRanges } from './record/effects.js';
 import { resolveMusic, syncInfo } from './music.js';
 
@@ -111,19 +112,28 @@ export async function buildFragMovie(cfg, { out, top, order, sinceMs, matchIds, 
 
   const stamp = new Date().toISOString().slice(0, 10);
   const file = out ?? path.join(cfg.dataDir, 'fragmovies', `fragmovie-${stamp}.mp4`);
+  // each match's own cinematics folder (data/matches/<id>/cinematics)
+  const cinematics = new Map();
+  const lookup = (id) => {
+    if (!cinematics.has(id)) cinematics.set(id, Object.assign(findCinematics(path.join(cfg.dataDir, 'matches', id, 'cinematics')), { matchId: id }));
+    return cinematics.get(id);
+  };
+  const segments = chosen.map((it) => {
+    const slow = slowRanges(it.clip, { startedAtTick: it.startedAtTick, tickRate: it.tickRate, effects: cfg.effects, highlights: cfg.highlights, camera: it.camera });
+    return {
+      index: it.clip.index,
+      cinematics: lookup(it.matchId),
+      video: it.video,
+      audio: it.audio,
+      label: fragMovieLabel(it),
+      captureFps: it.captureFps,
+      slow,
+      sync: syncInfo(it.clip, { startedAtTick: it.startedAtTick, tickRate: it.tickRate, camera: it.camera, slow }),
+    };
+  });
   const result = await buildVideo({
     title: lines,
-    segments: chosen.map((it) => {
-      const slow = slowRanges(it.clip, { startedAtTick: it.startedAtTick, tickRate: it.tickRate, effects: cfg.effects, highlights: cfg.highlights, camera: it.camera });
-      return {
-        video: it.video,
-        audio: it.audio,
-        label: fragMovieLabel(it),
-        captureFps: it.captureFps,
-        slow,
-        sync: syncInfo(it.clip, { startedAtTick: it.startedAtTick, tickRate: it.tickRate, camera: it.camera, slow }),
-      };
-    }),
+    segments: addCinematics(segments, null, cfg.reel, log, { matchOf: (l) => `${l.matchId}/` }),
     music: typeof music === 'object' ? music : resolveMusic(music, cfg, { log }),
     effects: cfg.effects,
     workDir: path.join(cfg.dataDir, 'fragmovies', 'work'),

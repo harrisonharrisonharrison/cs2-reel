@@ -230,6 +230,14 @@ export function songOffset(beats, music, startAt) {
 function clipFacts(segments, m, speed, startAt) {
   let at = startAt;
   return segments.map((seg) => {
+    if (seg.cinematic) {
+      // a cinematic: no kills, and everything between its kept start and end may be cut out
+      const c = seg.cinematic;
+      const cut = Math.min(c.maxCut ?? Infinity, Math.max(0, seg.duration - (c.keepStart ?? 1) - (c.keepEnd ?? 1)));
+      const f = { slow: [], length: seg.duration, startSlack: 0, endSlack: cut, score: 0, first: null, start: at, cands: [], eligible: false };
+      at += seg.duration;
+      return f;
+    }
     const slow = seg.slow ?? [];
     const K = seg.keyKill ?? null;
     const times = [...new Set(seg.syncKills ?? (K == null ? [] : [K]))].sort((a, b) => a - b);
@@ -495,7 +503,9 @@ export function planSync(segments, beats, { music, fps, speed = 0.25, startAt = 
       } else if (i > 0) {
         // move the cut instead: whole frames off (or back onto) the clip before
         const prev = plan[i - 1];
-        const k = Math.max(-Math.floor(prev.trimEnd * fps + 1e-9), Math.min(prev.frames - 1, Math.round(off * fps)));
+        // (a cinematic only gives up its middle: its end always plays)
+        const most = segments[i - 1].cinematic ? Math.floor((facts[i - 1].endSlack - prev.trimEnd) * fps + 1e-9) : prev.frames - 1;
+        const k = Math.max(-Math.floor(prev.trimEnd * fps + 1e-9), Math.min(most, Math.round(off * fps)));
         prev.trimEnd += k / fps;
         prev.frames -= k;
         frame -= k;

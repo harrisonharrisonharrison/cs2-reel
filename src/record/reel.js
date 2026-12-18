@@ -6,6 +6,7 @@ import { spawn } from 'node:child_process';
 import { blendFrames, effectsGraph, slowRanges } from './effects.js';
 import { cubeFor, lookFilters } from './look.js';
 import { flashFilters, planSync, syncInfo, trimRanges } from '../music.js';
+import { findCinematics, withCinematics } from '../cinematics.js';
 
 const dropsIn = (beats, offset, length) => (beats.drops ?? []).filter((t) => t - offset > 0 && t - offset < length).length;
 
@@ -26,6 +27,42 @@ export function run(bin, args, { cwd, stderr = false } = {}) {
     child.on('error', (e) => reject(new Error(`Could not run ${bin}: ${e.message}`)));
     child.on('close', (code) => (code === 0 ? resolve(stderr ? err : out) : reject(new Error(`${bin} failed (${code}):\n${err.slice(-2000)}`))));
   });
+}
+
+async function hasAudio(ffprobe, file) {
+  const out = await run(ffprobe, ['-v', 'error', '-select_streams', 'a', '-show_entries', 'stream=index', '-of', 'csv=p=0', file]);
+  return out.trim().length > 0;
+}
+
+/**
+ * The filter graph that shortens a cinematic by `cut` seconds out of its middle, so its first
+ * keepStart and last keepEnd seconds play untouched, with a short crossfade over the cut.
+ * Reads [0:v] and `audioIn`, writes [vfx] and [afx].
+ */
+export function cinematicGraph({ duration: D, cut: X, keepStart = 1, keepEnd = 1, crossfade = 0.25, fps, audioIn = '[1:a]' }) {
+  const a = `${audioIn}aresample=48000`;
+  if (!(X > 0.5 / fps)) return { graph: ['[0:v]null[vfx]', `${a}[afx]`], crossfade: 0 };
+  const middle = Math.max(0, D - keepStart - keepEnd);
+  const c = keepStart + middle / 2;
+  // the crossfade overlaps both sides, so it needs room in the middle too
+  let f = Math.max(0, Math.min(crossfade, X, middle - X));
+  if (f < 1 / fps) f = 0;
+  const endA = c - X / 2 + f / 2;
+  const startB = c + X / 2 - f / 2;
+  const n = (x) => x.toFixed(4);
+  const v = [
+    '[0:v]split[c1][c2]',
+    `[c1]trim=end=${n(endA)},setpts=PTS-STARTPTS,fps=${fps},settb=AVTB[ca]`,
+    `[c2]trim=start=${n(startB)},setpts=PTS-STARTPTS,fps=${fps},settb=AVTB[cb]`,
+    f ? `[ca][cb]xfade=transition=fade:duration=${n(f)}:offset=${n(endA - f)}[vfx]` : '[ca][cb]concat=n=2:v=1:a=0[vfx]',
+  ];
+  const au = [
+    `${a},asplit[d1][d2]`,
+    `[d1]atrim=end=${n(endA)},asetpts=PTS-STARTPTS[da]`,
+    `[d2]atrim=start=${n(startB)},asetpts=PTS-STARTPTS[db]`,
+    f ? `[da][db]acrossfade=d=${n(f)}[afx]` : '[da][db]concat=n=2:v=0:a=1[afx]',
+  ];
+  return { graph: [...v, ...au], crossfade: f };
 }
 
 async function durationOf(ffprobe, file) {
@@ -74,10 +111,6 @@ export function masterFilter(measured, { loudness = -14, truePeak = -1 } = {}) {
 }
 
 // ffmpeg reads a fade of length 0 as "the default length", so no fade means no filter.
-function fades(filter, seconds, total) {
-  return fadeInOut(filter, seconds, seconds, total);
-}
-
 function fadeInOut(filter, inSeconds, outSeconds, total) {
   return [
     inSeconds > 0 && `${filter}=in:st=0:d=${inSeconds}`,
@@ -157,11 +190,14 @@ export async function buildVideo({ title, segments, workDir, out, reel, effects,
       const slow = (segment.slow ?? [])
         .map((r) => ({ start: Math.min(r.start, src), end: Math.min(r.end, src) }))
         .filter((r) => r.end > r.start);
-      clips.push({ duration: src, slow, ...(segment.sync ?? { kills: [], keyKill: null }) });
+      if (segment.cinematic) clips.push({ duration: src, slow: [], kills: [], syncKills: [], keyKill: null, score: 0, cinematic: segment.cinematic });
+      else clips.push({ duration: src, slow, ...(segment.sync ?? { kills: [], keyKill: null }) });
     }
     const settings = { ...music?.settings, sync: Boolean(music && music.settings?.sync !== false) };
     const sync = planSync(clips, music?.beats ?? { beats: [] }, { music: settings, fps, speed, startAt: withTitle ? reel.titleSeconds : 0 });
 
+    // the whole video fades in from black (title card or first clip), sound included
+    const startFade = Math.max(0, reel.startFadeSeconds ?? 0);
     if (withTitle) {
       const filters = title.map((line, i) => {
         fs.writeFileSync(path.join(workDir, `title_${i}.txt`), line);
@@ -173,7 +209,7 @@ export async function buildVideo({ title, segments, workDir, out, reel, effects,
       await run(reel.ffmpegPath, ['-y',
         '-f', 'lavfi', '-i', `color=c=0x101418:s=${W}x${H}:r=${fps}:d=${d}`,
         '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo',
-        '-map', '0:v', '-vf', [...filters, ...fades('fade', reel.fadeSeconds, d)].join(',') || 'null', '-t', String(d), ...videoEnc, 'seg_000.mp4',
+        '-map', '0:v', '-vf', [...filters, ...fadeInOut('fade', Math.min(Math.max(reel.fadeSeconds, startFade), d / 2), reel.fadeSeconds, d)].join(',') || 'null', '-t', String(d), ...videoEnc, 'seg_000.mp4',
         '-map', '1:a', '-t', String(d), ...audioEnc, 'seg_000.wav'], { cwd: workDir });
       parts.push('seg_000');
     }
@@ -182,6 +218,10 @@ export async function buildVideo({ title, segments, workDir, out, reel, effects,
     for (const [i, segment] of segments.entries()) {
       const n = i + 1;
       const { trimStart, trimEnd, frames, synced } = sync.segments[i];
+      if (segment.cinematic) {
+        await cinematicPart(i, segment);
+        continue;
+      }
       const src = clips[i].duration - trimStart - trimEnd;
       const ranges = trimRanges(clips[i].slow, trimStart, src);
       const { graph } = effectsGraph({
@@ -201,8 +241,7 @@ export async function buildVideo({ title, segments, workDir, out, reel, effects,
       // the reel's end: the last frame holds while the picture fades to black
       const hold = last ? Math.max(0, Math.round((reel.endHoldSeconds ?? 0) * fps)) : 0;
       const d = (frames + hold) / fps;
-      const f = Math.min(reel.fadeSeconds, d / 4);
-      const endFade = last ? Math.min(Math.max(f, reel.endFadeSeconds ?? 0), d / 2) : f;
+      const { fadeIn, fadeOut } = partFades(i, segment, d);
       const notes = [ranges.length && `${ranges.length} slow-motion moment(s)`, synced && `kill on the ${synced.kind === 'phrase' ? 'phrase start' : synced.kind} at ${synced.kill.toFixed(2)}s`].filter(Boolean);
       log(`video: part ${n}/${segments.length} (${d.toFixed(1)}s${notes.length ? `, ${notes.join(', ')}` : ''})`);
 
@@ -216,14 +255,50 @@ export async function buildVideo({ title, segments, workDir, out, reel, effects,
         // a quick white flash on the kill: strong on a drop, short and faint on other beats
         vf.push(...flashFilters(synced.kind, synced.kill - sync.segments[i].startFrame / fps, fps, music?.settings));
       }
-      vf.push(...fadeInOut('fade', f, endFade, d));
-      const af = ['apad', ...fadeInOut('afade', f, endFade, d)].join(',');
+      vf.push(...fadeInOut('fade', fadeIn, fadeOut, d));
+      const af = ['apad', ...fadeInOut('afade', fadeIn, fadeOut, d)].join(',');
       const filter = [...graph, `[vfx]${vf.join(',')}[v]`, `[afx]${af}[a]`].join(';');
 
       const seg = `seg_${String(n).padStart(3, '0')}`;
       const cut = ['-ss', trimStart.toFixed(4), '-t', src.toFixed(4)];
       await run(reel.ffmpegPath, ['-y', ...cut, '-i', segment.video,
         ...(segment.audio ? [...cut, '-i', segment.audio] : ['-f', 'lavfi', '-t', src.toFixed(3), '-i', 'anullsrc=r=48000:cl=stereo']),
+        '-filter_complex', filter,
+        '-map', '[v]', '-frames:v', String(frames + hold), '-t', d.toFixed(4), ...videoEnc, `${seg}.mp4`,
+        '-map', '[a]', '-t', d.toFixed(4), ...audioEnc, `${seg}.wav`], { cwd: workDir });
+      parts.push(seg);
+    }
+
+    // The fades of part i: quick ones between clips, none inside a clip's group of cinematics,
+    // a fade in from black at the very start and a longer fade out at the end.
+    function partFades(i, segment, d) {
+      const f = Math.min(reel.fadeSeconds, d / 4);
+      const last = i === segments.length - 1;
+      let fadeIn = segment.seamlessIn ? 0 : f;
+      if (i === 0 && !withTitle) fadeIn = Math.min(Math.max(fadeIn, startFade), d / 2);
+      const fadeOut = last ? Math.min(Math.max(f, reel.endFadeSeconds ?? 0), d / 2) : segment.seamlessOut ? 0 : f;
+      return { fadeIn, fadeOut };
+    }
+
+    async function cinematicPart(i, segment) {
+      const n = i + 1;
+      const { trimEnd: cut, frames } = sync.segments[i];
+      const c = segment.cinematic;
+      const D = clips[i].duration;
+      const last = i === segments.length - 1;
+      const hold = last ? Math.max(0, Math.round((reel.endHoldSeconds ?? 0) * fps)) : 0;
+      const d = (frames + hold) / fps;
+      const sound = await hasAudio(reel.ffprobePath, segment.video);
+      const { graph } = cinematicGraph({ duration: D, cut, keepStart: c.keepStart, keepEnd: c.keepEnd, crossfade: c.crossfade, fps, audioIn: sound ? '[0:a]' : '[1:a]' });
+      const what = `cinematic ${c.name}, ${c.side} clip #${c.clip}`;
+      log(`video: part ${n}/${segments.length} (${d.toFixed(1)}s, ${what}${cut > 0.5 / fps ? `, ${cut.toFixed(2)}s cut from its middle` : ''})`);
+      const { fadeIn, fadeOut } = partFades(i, segment, d);
+      const vf = [fit, ...look, `tpad=stop_mode=clone:stop_duration=${(1 + hold / fps).toFixed(3)}`, ...fadeInOut('fade', fadeIn, fadeOut, d)];
+      const af = ['apad', ...fadeInOut('afade', fadeIn, fadeOut, d)].join(',');
+      const filter = [...graph, `[vfx]${vf.join(',')}[v]`, `[afx]${af}[a]`].join(';');
+      const seg = `seg_${String(n).padStart(3, '0')}`;
+      await run(reel.ffmpegPath, ['-y', '-i', segment.video,
+        ...(sound ? [] : ['-f', 'lavfi', '-t', D.toFixed(3), '-i', 'anullsrc=r=48000:cl=stereo']),
         '-filter_complex', filter,
         '-map', '[v]', '-frames:v', String(frames + hold), '-t', d.toFixed(4), ...videoEnc, `${seg}.mp4`,
         '-map', '[a]', '-t', d.toFixed(4), ...audioEnc, `${seg}.wav`], { cwd: workDir });
@@ -250,7 +325,8 @@ export async function buildVideo({ title, segments, workDir, out, reel, effects,
         '-filter_complex', `[0:a]volume=${m.gameVolume ?? 0.45}[g];${songAudio}[m];[g][m]amix=inputs=2:duration=first:normalize=0[a]`, ...mixed], { cwd: workDir });
     }
     const measured = reel.loudness == null || reel.loudness === false ? null : await loudnessOf(reel.ffmpegPath, 'mix.wav', workDir);
-    await run(reel.ffmpegPath, ['-y', '-i', 'joined.mp4', '-i', 'mix.wav', '-map', '0:v', '-map', '1:a', '-af', masterFilter(measured, reel),
+    await run(reel.ffmpegPath, ['-y', '-i', 'joined.mp4', '-i', 'mix.wav', '-map', '0:v', '-map', '1:a',
+      '-af', [startFade > 0 && `afade=t=in:st=0:d=${Math.min(startFade, length / 2).toFixed(3)}`, masterFilter(measured, reel)].filter(Boolean).join(','),
       '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2', '-t', length.toFixed(4), '-movflags', '+faststart', outAbs], { cwd: workDir });
     if (measured != null) log(`sound: ${measured.toFixed(1)} LUFS mixed → ${reel.loudness} LUFS, peaks held under ${reel.truePeak ?? -1} dB`);
     if (music) {
@@ -291,6 +367,7 @@ export function reelSegments(plan, recording, recordingDir, { onlyHighlights = f
       const audio = rec.audio ? path.resolve(recordingDir, rec.audio) : null;
       if (rec.audio && !fs.existsSync(audio)) noSound.push(rec.index);
       return {
+        index: rec.index,
         video: path.resolve(recordingDir, rec.video),
         audio: audio && fs.existsSync(audio) ? audio : null,
         label: clip ? clipLabel(clip) : null,
@@ -302,11 +379,21 @@ export function reelSegments(plan, recording, recordingDir, { onlyHighlights = f
   return { segments, skipped, missing, noSound };
 }
 
+/** Puts the cinematics around their clips, and says which were used and which weren't. */
+export function addCinematics(segments, found, reel, log, opts) {
+  const { segments: out, used, unused } = withCinematics(segments, found, reel, opts);
+  const ignored = [found, ...segments.map((s) => s.cinematics)].filter(Boolean).flatMap((f) => f.ignored);
+  if (used) log(`cinematics: ${used} put around their clips`);
+  if (ignored.length) log(`cinematics: ignoring ${ignored.length} video(s) not named like clip07-before.mp4 / clip07-after.mp4: ${[...new Set(ignored)].join(', ')}`);
+  if (unused.length) log(`cinematics: ${unused.length} not used, their clip isn't in this video: ${unused.join(', ')}`);
+  return out;
+}
+
 /**
  * @param plan clips.json
  * @param recording recording.json (paths relative to recordingDir)
  */
-export async function buildReel(plan, recording, { recordingDir, out, reel, effects, highlights, music = null, log = console.log, onlyHighlights = false }) {
+export async function buildReel(plan, recording, { recordingDir, cinematicsDir = null, out, reel, effects, highlights, music = null, log = console.log, onlyHighlights = false }) {
   const { segments, skipped, missing, noSound } = reelSegments(plan, recording, recordingDir, { onlyHighlights, effects, highlights });
   const list = (xs) => `#${xs.join(', #')}`;
   if (skipped.length) log(`leaving out ${skipped.length} clip(s) marked "skip" in clips.json: ${list(skipped)}`);
@@ -316,5 +403,7 @@ export async function buildReel(plan, recording, { recordingDir, out, reel, effe
     if (skipped.length || missing.length) throw new Error('Nothing left to put in the reel: every recorded clip is skipped or missing.');
     throw new Error(onlyHighlights ? 'None of the recorded clips is a highlight.' : 'Nothing to put in the reel: no clips were recorded.');
   }
-  return buildVideo({ title: titleLines(plan), segments, workDir: path.join(recordingDir, 'reel-work'), out, reel, effects, music, log });
+  const found = findCinematics(cinematicsDir);
+  const withCine = addCinematics(segments, found, reel, log);
+  return buildVideo({ title: titleLines(plan), segments: withCine, workDir: path.join(recordingDir, 'reel-work'), out, reel, effects, music, log });
 }

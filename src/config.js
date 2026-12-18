@@ -93,6 +93,13 @@ const DEFAULTS = {
     truePeak: -1, // dB: a limiter keeps peaks under this, so nothing clips
     endHoldSeconds: 1, // the last frame holds this long at the very end...
     endFadeSeconds: 1.5, // ...while the picture fades to black over this long
+    startFadeSeconds: 1, // the video fades in from black over this long (0: no fade in)
+    // cinematics (see cinematics.js): with music, time may be cut out of their middle; this much of
+    // their start and end always plays, and a crossfade this long covers the cut
+    cinematicKeepStartSeconds: 1,
+    cinematicKeepEndSeconds: 1,
+    cinematicCrossfadeSeconds: 0.25,
+    cinematicMaxCutSeconds: null, // the most the sync may cut from one cinematic (null: all of its middle)
   },
 };
 

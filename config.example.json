@@ -146,7 +146,12 @@
     "loudness": -14,
     "truePeak": -1,
     "endHoldSeconds": 1,
-    "endFadeSeconds": 1.5
+    "endFadeSeconds": 1.5,
+    "startFadeSeconds": 1,
+    "cinematicKeepStartSeconds": 1,
+    "cinematicKeepEndSeconds": 1,
+    "cinematicCrossfadeSeconds": 0.25,
+    "cinematicMaxCutSeconds": null
   },
   "cleanup": {
     "deleteStagedDemo": true,

@@ -74,7 +74,7 @@ test('the reel is graded, while the flash on top stays ungraded white', { timeou
   try {
     const cfg = loadConfig(path.join(tmp, 'none.json'));
     const FPS = 30;
-    const base = { ...cfg.reel, width: 160, height: 90, fps: FPS, preset: 'ultrafast', crf: 0, titleCard: false, labels: false, fadeSeconds: 0, endHoldSeconds: 0, endFadeSeconds: 0 };
+    const base = { ...cfg.reel, width: 160, height: 90, fps: FPS, preset: 'ultrafast', crf: 0, titleCard: false, labels: false, fadeSeconds: 0, startFadeSeconds: 0, endHoldSeconds: 0, endFadeSeconds: 0 };
     const video = path.join(tmp, 'c.mp4');
     execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=0x5a7a96:s=160x90:r=60:d=3', '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', video]);
     const b = [];

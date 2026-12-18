@@ -17,11 +17,12 @@ export function matchPaths(target, cfg) {
       clipsPath: path.join(matchDir, 'clips.json'),
       recordingDir: path.join(matchDir, 'recording'),
       reelPath: path.join(matchDir, 'reel.mp4'),
+      cinematicsDir: path.join(matchDir, 'cinematics'),
     };
   }
   if (String(target).endsWith('.json') && fs.existsSync(target)) {
     const base = String(target).replace(/(\.clips)?\.json$/, '');
-    return { clipsPath: path.resolve(target), recordingDir: path.resolve(`${base}.recording`), reelPath: path.resolve(`${base}.reel.mp4`) };
+    return { clipsPath: path.resolve(target), recordingDir: path.resolve(`${base}.recording`), reelPath: path.resolve(`${base}.reel.mp4`), cinematicsDir: path.resolve(`${base}.cinematics`) };
   }
   throw new Error(`"${target}" is neither a match id in ${path.join(cfg.dataDir, 'matches')} nor a clips.json file.`);
 }
@@ -92,13 +93,13 @@ export async function recordTarget(target, cfg, { onlyHighlights = false, log = 
 
 export async function reelTarget(target, cfg, { log = console.log, onlyHighlights = false, music } = {}) {
   const paths = matchPaths(target, cfg);
-  const { clipsPath, recordingDir, reelPath } = paths;
+  const { clipsPath, recordingDir, reelPath, cinematicsDir } = paths;
   const manifest = path.join(recordingDir, 'recording.json');
   if (!fs.existsSync(manifest)) throw new Error(`No recording yet for ${target}: run "record ${target}" first.`);
   const recording = JSON.parse(fs.readFileSync(manifest, 'utf8'));
   const out = onlyHighlights ? reelPath.replace(/\.mp4$/, '-best.mp4') : reelPath;
   const song = typeof music === 'object' ? music : resolveMusic(music, cfg, { log });
-  const result = await buildReel(readPlan(clipsPath, cfg), recording, { recordingDir, out, reel: cfg.reel, effects: cfg.effects, highlights: cfg.highlights, music: song, log, onlyHighlights });
+  const result = await buildReel(readPlan(clipsPath, cfg), recording, { recordingDir, cinematicsDir, out, reel: cfg.reel, effects: cfg.effects, highlights: cfg.highlights, music: song, log, onlyHighlights });
   await cleanupAfterReel(paths, cfg, { log });
   return result;
 }

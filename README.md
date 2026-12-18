@@ -182,7 +182,9 @@ corner is always turned off (`r_show_build_info 0`), whatever `gameCommands` say
 YouTube plays at) with one gain for the whole reel, and a limiter keeps peaks under `reel.truePeak`
 (−1 dB), so loud moments like gunfire over a drop never clip. Set `"loudness": null` to leave the mix
 as it is. At the very end, the last frame holds for `reel.endHoldSeconds` (1 s) while the picture
-fades to black over `reel.endFadeSeconds` (1.5 s), together with the music.
+fades to black over `reel.endFadeSeconds` (1.5 s), together with the music. The video, reels and
+frag movies alike, also starts with a fade in from black over `reel.startFadeSeconds` (1 s), picture
+and sound together (`0` turns it off).
 
 **`-insecure` matters:** HLAE injects into the game, so CS2 must run with `-insecure` (cs2-reel
 always adds it), which keeps it off VAC-secured servers. Close this CS2 before you go back to
@@ -306,6 +308,39 @@ saves the look as a `.cube` for Premiere, DaVinci Resolve or OBS. The vignette a
 aren't part of the exported `.cube`: a LUT can't hold them, since they depend on where a pixel is,
 not its color. The grade adds about 12 ms per 1080p frame on four cores, about a minute for a
 75 s reel, and less with more cores.
+
+## Cinematics
+
+Shots you record yourself (a flythrough of the site, a slow pan over the team before the round)
+can go right before or right after a clip. Put them in a `cinematics` folder in the match's folder,
+`data/matches/<match id>/cinematics/` (next to `recording/`), named after the clip they belong to.
+The number is the clip's number in clips.json, as `highlights` shows it:
+
+```
+clip07-before.mp4     plays right before clip 7
+clip07-after.mp4      plays right after it
+clip07-before-2.mp4   a second one before clip 7, after clip07-before.mp4 (-2, -3… set the order)
+```
+
+The leading zero, `-` or `_`, and capitals don't matter (`clip7_after.MOV` works); mp4, mov, mkv,
+avi and webm are read. A video in the folder that doesn't follow the scheme is listed when the reel is
+built, and so is a cinematic whose clip isn't in the video (skipped, or not a highlight in a
+`--best` reel or a frag movie). For a match you parsed from a clips.json file, the folder is
+`<name>.cinematics` next to `<name>.recording`. Frag movies use each match's own folder.
+
+- **Straight cuts:** a clip and its cinematics play as one piece, with no fade between them. The
+  usual quick fades sit at the outer edges of the group.
+- **Fit to the beat:** with music, the sync may shorten a cinematic to put the cuts and kills around
+  it on the beat. It only cuts time out of the middle, so its first `reel.cinematicKeepStartSeconds`
+  (1 s) and last `reel.cinematicKeepEndSeconds` (1 s) always play out, and a
+  `reel.cinematicCrossfadeSeconds` (0.25 s) crossfade covers the cut, picture and sound. A cinematic
+  isn't limited by `music.maxTrimSeconds`: all of its middle may go. To keep more of it, set
+  `reel.cinematicMaxCutSeconds` (say `2`), or make the kept start and end longer. The log says how
+  much was cut: `cinematic clip07-before.mp4, before clip #7, 2.40s cut from its middle`.
+- **Without music**, cinematics play whole.
+- **Look and sound:** they get the same size, frame rate and color grade as the clips, and keep their
+  own sound if they have any (it's mixed under the music like game sound). They get no label, flash
+  or slow motion.
 
 ## Camera moves
 
