@@ -70,8 +70,9 @@ Then open http://127.0.0.1:4317. It runs the same functions as the commands belo
   If the bot needs a Steam Guard code, the page asks for it.
 - **Jobs:** record, render and build-reel jobs go into one queue and run one at a time (recording
   takes over the game, rendering takes every core). Tick several matches to queue them all at once,
-  with "highlights only" for `--best` and a song for `--music`. The panel on the right shows each
-  job's log as it runs; a job that's still waiting can be cancelled.
+  with "highlights only" for `--best` and a song for `--music` (shift-click ticks a range). The panel
+  on the right shows each job's log as it runs, with how far it is and the recorder's estimate of
+  the time left (also in the tab's title); a job that's still waiting can be cancelled.
 - **A match's page:** the reel in a player, each recorded clip, the clips with their scores and
   why, and a skip box per clip (the same as `skip`).
 - **Delete:** the demo, the recordings, the reel or the whole match, each after a dialog that lists

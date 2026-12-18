@@ -102,10 +102,29 @@ function mapChip(map) {
   return h('span', { class: 'map-chip', style: { background: `linear-gradient(135deg, ${color}, ${color}99)` }, 'aria-hidden': 'true' }, name.slice(0, 3));
 }
 
+/**
+ * A video whose first frame is black (every reel fades in) shows a frame from a second in until it's
+ * played; playing starts from the beginning.
+ */
+export function videoEl(attrs) {
+  const v = h('video', { controls: true, preload: 'metadata', playsinline: true, ...attrs });
+  let peeked = false;
+  v.addEventListener('loadedmetadata', () => {
+    if (peeked || v.currentTime > 0 || !(v.duration > 3)) return;
+    peeked = true;
+    v.currentTime = 1.2;
+    v.addEventListener('play', () => {
+      if (Math.abs(v.currentTime - 1.2) < 0.05) v.currentTime = 0;
+    }, { once: true });
+  });
+  return v;
+}
+
 // ---------- app state ----------
 export const store = {
   status: null,
   matches: [],
+  loaded: false,
   jobs: new Map(), // id → job (no log)
   logs: new Map(), // id → [{t, stream, text}]
   selectedJob: null,
@@ -122,6 +141,7 @@ export function on(fn) {
 
 export async function refreshMatches() {
   store.matches = await api('GET', '/api/matches');
+  store.loaded = true;
   emit('matches');
 }
 
@@ -136,6 +156,7 @@ export async function queueJobs(body, okText) {
 }
 
 // ---------- live events ----------
+let renderSoon = null;
 function connect() {
   const conn = document.getElementById('conn');
   const es = new EventSource('/api/events');
@@ -184,6 +205,10 @@ function connect() {
     if (log.length > 4000) log.splice(0, log.length - 4000);
     store.logs.set(line.jobId, log);
     if (line.jobId === store.selectedJob) appendLog(line);
+    if (!renderSoon) renderSoon = setTimeout(() => {
+      renderSoon = null;
+      renderJobs();
+    }, 250);
     emit('log');
   });
   es.addEventListener('matches', () => refreshMatches().catch(() => {}));
@@ -236,6 +261,8 @@ function renderJobs() {
   const badge = document.getElementById('jobs-badge');
   badge.hidden = !active;
   badge.textContent = active;
+  const running = jobs.find((j) => j.status === 'running');
+  document.title = running ? `● ${running.label}${progressOf(running) != null ? ` · ${Math.round(progressOf(running) * 100)}%` : ''} · cs2-reel` : 'cs2-reel';
   fill(list, 
     ...(jobs.length
       ? jobs.map((j) =>
@@ -247,7 +274,8 @@ function renderJobs() {
             onkeydown: (e) => e.key === 'Enter' && selectJob(j.id, { byHand: true }),
           },
           h('span', { class: 'dot', 'aria-label': j.status }),
-          h('div', { class: 'job-label' }, j.label, h('div', { class: 'job-meta' }, jobMeta(j))),
+          h('div', { class: 'job-label' }, j.label, h('div', { class: 'job-meta' }, jobMeta(j)),
+            j.status === 'running' && progressOf(j) != null && h('div', { class: 'job-progress' }, h('i', { style: { width: `${Math.round(progressOf(j) * 100)}%` } }))),
           j.status === 'queued'
             ? h('button', { class: 'btn ghost small x', title: 'Take it off the queue', onclick: (e) => {
                 e.stopPropagation();
@@ -259,9 +287,36 @@ function renderJobs() {
   );
 }
 
+/**
+ * How far a running job is, from its log: the recorder's "clip 3/12 …: done in …" lines, or the
+ * reel step's "video: part 4/12 …". Null when the log says nothing countable yet.
+ */
+function progressOf(job) {
+  const log = store.logs.get(job.id) ?? [];
+  for (let i = log.length - 1; i >= Math.max(0, log.length - 200); i--) {
+    const t = log[i].text;
+    let m = /^clip (\d+)\/(\d+) .*: done in/.exec(t);
+    if (m) return (job.type === 'render' ? 0.8 : 1) * (Number(m[1]) / Number(m[2]));
+    m = /^video: part (\d+)\/(\d+)/.exec(t);
+    if (m) return (job.type === 'render' ? 0.8 : 0) + (job.type === 'render' ? 0.2 : 0.95) * (Number(m[1]) / Number(m[2]));
+    if (/^(sound|music): /.test(t) && job.type !== 'beats') return job.type === 'render' ? 0.99 : 0.97;
+  }
+  return null;
+}
+
+/** "about 4m left" from the recorder's own estimate, while a record or render job runs. */
+function etaOf(job) {
+  const log = store.logs.get(job.id) ?? [];
+  for (let i = log.length - 1; i >= Math.max(0, log.length - 50); i--) {
+    const m = /about (\S+) left/.exec(log[i].text);
+    if (m) return `about ${m[1]} left`;
+  }
+  return null;
+}
+
 function jobMeta(j) {
   if (j.status === 'queued') return 'waiting';
-  if (j.status === 'running') return `running · ${duration(j.startedAt)}`;
+  if (j.status === 'running') return [`running · ${duration(j.startedAt)}`, progressOf(j) != null && `${Math.round(progressOf(j) * 100)}%`, etaOf(j)].filter(Boolean).join(' · ');
   if (j.status === 'cancelled') return 'cancelled';
   return `${j.status} · ${duration(j.startedAt, j.endedAt)} · ${ago(j.endedAt)}`;
 }
@@ -409,11 +464,19 @@ function matchesView(root) {
   const card = h('div', { class: 'card' });
   fill(root, head, notices, card);
 
+  let lastTicked = null;
   const best = h('input', { type: 'checkbox', id: 'bulk-best' });
   const song = songSelect({ id: 'bulk-song' });
 
   function bulk(type) {
-    const ids = [...store.selection];
+    let ids = [...store.selection];
+    if (type === 'reel') {
+      // a reel needs recordings: leave out the matches that have none, and say so
+      const without = ids.filter((id) => !store.matches.find((m) => m.id === id)?.recording?.recorded);
+      ids = ids.filter((id) => !without.includes(id));
+      if (without.length) toast(`${without.length} match${without.length === 1 ? ' has' : 'es have'} nothing recorded yet: ${ids.length ? 'left out' : 'record first'}`, ids.length ? '' : 'error');
+      if (!ids.length) return;
+    }
     return queueJobs({ type, matchIds: ids, best: best.checked, music: song.value || undefined }).then((j) => {
       if (j) {
         store.selection.clear();
@@ -434,6 +497,10 @@ function matchesView(root) {
     document.getElementById('match-sub').textContent = ms.length
       ? `${ms.length} match${ms.length === 1 ? '' : 'es'} · ${bytes(ms.reduce((s, m) => s + m.bytes, 0))} on disk`
       : '';
+    if (!store.loaded) {
+      fill(card, h('div', { class: 'empty' }, h('span', { class: 'spinner' }), ' Loading matches…'));
+      return;
+    }
     if (!ms.length) {
       fill(card, h('div', { class: 'empty' }, h('h2', {}, 'No matches yet'), h('p', {}, 'Fetch your latest matches from Steam, or paste a share code above.')));
       return;
@@ -454,30 +521,35 @@ function matchesView(root) {
       h('label', { class: 'small-check', title: 'Only the highlight clips (reel-best.mp4)' }, best, 'highlights only'),
       song,
     );
-    const rows = ms.map((m) => {
-      const box = h('input', { type: 'checkbox', 'aria-label': `Select ${m.id}`, disabled: !m.parsed, onchange: (e) => {
-        e.target.checked ? store.selection.add(m.id) : store.selection.delete(m.id);
+    const rows = ms.map((m, i) => {
+      const box = h('input', { type: 'checkbox', 'aria-label': `Select ${m.id}`, disabled: !m.parsed, onclick: (e) => {
+        // shift-click ticks (or unticks) everything since the last box clicked
+        const range = e.shiftKey && lastTicked != null ? ms.slice(Math.min(lastTicked, i), Math.max(lastTicked, i) + 1) : [m];
+        for (const x of range) if (x.parsed) e.target.checked ? store.selection.add(x.id) : store.selection.delete(x.id);
+        lastTicked = i;
         draw();
       } });
       box.checked = store.selection.has(m.id);
       const rec = m.recording;
-      return h('tr', { class: store.selection.has(m.id) ? 'selected' : '' },
+      return h('tr', { class: `clickable${store.selection.has(m.id) ? ' selected' : ''}`, onclick: (e) => {
+        if (e.target.closest('input, button, a, .menu')) return;
+        location.hash = `#/match/${m.id}`;
+      } },
         h('td', {}, box),
         h('td', {}, h('a', { href: `#/match/${m.id}`, class: 'mapname' }, mapChip(m.map),
           h('div', {}, h('div', { class: 'map' }, mapShort(m.map ?? 'unknown map')), h('div', { class: 'faint mono' }, m.id)))),
         h('td', { class: 'dim' }, when(m.matchTime) || h('span', { class: 'faint' }, '—')),
-        h('td', {}, m.player ?? h('span', { class: 'faint' }, '—')),
         h('td', { class: 'num' }, m.summary ? `${m.summary.kills} / ${m.summary.headshots}` : '—'),
         h('td', { class: 'num' }, m.summary ? [String(m.summary.clips), ' ', h('span', { class: 'star', title: 'highlights' }, `★${m.summary.highlights}`)] : '—'),
-        h('td', {}, stageBadge(m)),
+        h('td', {}, stageBadge(m), m.stage === 'failed' && m.state?.error && h('div', { class: 'row-error', title: m.state.error }, m.state.error)),
         h('td', {}, rec ? h('span', { title: `${rec.recorded} of ${rec.wanted} clips recorded` }, h('span', { class: 'bar' }, h('i', { style: { width: `${Math.round((100 * rec.recorded) / Math.max(1, rec.wanted))}%` } })), ' ', h('span', { class: 'dim' }, `${rec.recorded}/${rec.wanted}`)) : h('span', { class: 'faint' }, '—')),
         h('td', {}, m.reel || m.reelBest ? h('a', { href: `#/match/${m.id}`, title: 'Watch' }, '▶ ', m.reel ? 'reel' : 'best') : h('span', { class: 'faint' }, '—')),
-        h('td', { class: 'num dim' }, bytes(m.bytes)),
+        h('td', { class: 'num dim opt' }, bytes(m.bytes)),
         h('td', {}, h('div', { class: 'row-actions' }, matchActions(m))),
       );
     });
     fill(card, toolbar, h('div', { style: { overflowX: 'auto' } }, h('table', {},
-      h('thead', {}, h('tr', {}, h('th', { style: { width: '28px' } }, allBox), h('th', {}, 'Map'), h('th', {}, 'Played'), h('th', {}, 'Player'), h('th', { class: 'num' }, 'K / HS'), h('th', { class: 'num' }, 'Clips'), h('th', {}, 'Status'), h('th', {}, 'Recorded'), h('th', {}, 'Video'), h('th', { class: 'num' }, 'Size'), h('th'))),
+      h('thead', {}, h('tr', {}, h('th', { style: { width: '28px' } }, allBox), h('th', {}, 'Map'), h('th', {}, 'Played'), h('th', { class: 'num' }, 'K / HS'), h('th', { class: 'num' }, 'Clips'), h('th', {}, 'Status'), h('th', {}, 'Recorded'), h('th', {}, 'Video'), h('th', { class: 'num opt' }, 'Size'), h('th'))),
       h('tbody', {}, rows))));
   }
   draw();
@@ -507,7 +579,7 @@ function matchView(root, id) {
     const s = m.summary;
     const sources = [m.reel && { rel: 'reel.mp4', label: 'Reel' }, m.reelBest && { rel: 'reel-best.mp4', label: 'Best of' }].filter(Boolean);
     if (!playing || !(sources.some((x) => x.rel === playing) || playing.startsWith('recording/'))) playing = sources[0]?.rel ?? null;
-    const video = playing ? h('video', { controls: true, preload: 'metadata', src: videoSrc(playing) }) : null;
+    const video = playing ? videoEl({ src: playing.startsWith('recording/') ? `/media/matches/${encodeURIComponent(id)}/${playing}` : videoSrc(playing) }) : null;
     const player = h('div', { class: 'player' },
       video ?? h('div', { class: 'no-video' }, h('strong', {}, 'No reel yet'), h('span', {}, m.recording?.recorded ? 'Build it from the recordings.' : 'Record the clips first, then build the reel.')),
       h('div', { class: 'player-bar' },
@@ -540,11 +612,11 @@ function matchView(root, id) {
         h('button', { class: 'btn danger small', disabled: !info || m.busy, onclick: async () => (await deleteFromMatch(id, what)) && reload() }, 'Delete…'));
     }
 
-    const clipRows = (m.clips ?? []).map((c) => h('tr', { class: c.skip ? 'skipped' : '' },
+    const clipRows = (m.clips ?? []).map((c) => h('tr', { class: `${c.skip ? 'skipped' : ''}${playing === c.video ? ' playing' : ''}` },
       h('td', { class: 'num dim' }, `#${c.index}`),
       h('td', { class: 'num' }, c.round),
       h('td', { class: 'num' }, h('span', { class: 'score' }, c.score), c.highlight ? h('span', { class: 'star', title: 'highlight' }, ' ★') : ''),
-      h('td', {}, c.tags.map((t) => h('span', { class: 'tag' }, t)), h('div', { class: 'faint', style: { fontSize: '12px' } }, c.reasons.join(', '))),
+      h('td', { class: 'why' }, c.tags.map((t) => h('span', { class: 'tag' }, t)), h('span', { class: 'faint reasons' }, c.reasons.join(' · '))),
       h('td', { class: 'num dim' }, `${c.durationSeconds?.toFixed?.(1) ?? ''}s`),
       h('td', {}, c.recorded ? h('button', { class: 'btn ghost small', onclick: () => {
         playing = c.video;
@@ -559,7 +631,6 @@ function matchView(root, id) {
           await reload();
         }) }), { checked: c.skip }), 'skip')),
     ));
-    if (playing?.startsWith('recording/') && video) video.src = `/media/matches/${encodeURIComponent(id)}/${playing}`;
 
     fill(root, 
       h('div', { class: 'page-head' },
@@ -572,20 +643,22 @@ function matchView(root, id) {
           matchActions(m, { compact: true }))),
       m.state?.error && h('div', { class: 'notice' }, h('div', {}, h('strong', {}, 'Last error: '), m.state.error)),
       m.planError && h('div', { class: 'notice' }, h('div', {}, h('strong', {}, 'clips.json: '), m.planError)),
-      s && h('div', { class: 'stats' },
-        h('div', {}, h('b', {}, s.kills), h('span', {}, `kills · ${s.headshots} HS`)),
-        h('div', {}, h('b', {}, s.rounds), h('span', {}, 'rounds')),
-        h('div', {}, h('b', {}, s.clips), h('span', {}, `clips${s.skipped ? ` · ${s.skipped} skipped` : ''}`)),
-        h('div', {}, h('b', { class: 'star' }, `★ ${s.highlights}`), h('span', {}, 'highlights'))),
-      h('div', { class: 'grid-2' },
-        h('div', { style: { display: 'grid', gap: '16px' } }, player, files),
-        h('div', { class: 'card' },
-          h('div', { class: 'toolbar' }, h('h2', {}, 'Clips'), h('span', { class: 'spacer' }), h('span', { class: 'dim' }, 'skipped clips stay in clips.json')),
-          m.clips?.length
-            ? h('div', { style: { overflowX: 'auto' } }, h('table', { class: 'clips' },
-                h('thead', {}, h('tr', {}, h('th', { class: 'num' }, 'Clip'), h('th', { class: 'num' }, 'Rnd'), h('th', { class: 'num' }, 'Score'), h('th', {}, 'Why'), h('th', { class: 'num' }, 'Len'), h('th'), h('th'))),
-                h('tbody', {}, clipRows)))
-            : h('div', { class: 'empty' }, m.parsed ? 'No kills in this match.' : 'Not parsed yet.'))),
+      h('div', { class: 'grid-2 match-top' },
+        player,
+        h('div', { style: { display: 'grid', gap: '16px', alignContent: 'start' } },
+          s && h('div', { class: 'stats' },
+            h('div', {}, h('b', {}, s.kills), h('span', {}, `kills · ${s.headshots} HS`)),
+            h('div', {}, h('b', {}, s.rounds), h('span', {}, 'rounds')),
+            h('div', {}, h('b', {}, s.clips), h('span', {}, `clips${s.skipped ? ` · ${s.skipped} skipped` : ''}`)),
+            h('div', {}, h('b', { class: 'star' }, `★ ${s.highlights}`), h('span', {}, 'highlights'))),
+          files)),
+      h('div', { class: 'card', style: { marginTop: '16px' } },
+        h('div', { class: 'toolbar' }, h('h2', {}, 'Clips'), h('span', { class: 'spacer' }), h('span', { class: 'dim' }, '★ highlight · a skipped clip stays in clips.json but is left out of every video')),
+        m.clips?.length
+          ? h('div', { style: { overflowX: 'auto' } }, h('table', { class: 'clips' },
+              h('thead', {}, h('tr', {}, h('th', { class: 'num' }, 'Clip'), h('th', { class: 'num' }, 'Round'), h('th', { class: 'num' }, 'Score'), h('th', {}, 'Tags and why'), h('th', { class: 'num' }, 'Length'), h('th'), h('th'))),
+              h('tbody', {}, clipRows)))
+          : h('div', { class: 'empty' }, m.parsed ? 'No kills in this match.' : 'Not parsed yet.')),
     );
   }
   reload();
@@ -629,7 +702,7 @@ function fragView(root) {
   function draw() {
     const cur = movies.find((x) => x.name === current);
     fill(playerCard, 
-      cur ? h('video', { controls: true, preload: 'metadata', src: `/media/fragmovies/${encodeURIComponent(cur.name)}?v=${encodeURIComponent(cur.mtime)}` })
+      cur ? videoEl({ src: `/media/fragmovies/${encodeURIComponent(cur.name)}?v=${encodeURIComponent(cur.mtime)}` })
         : h('div', { class: 'no-video' }, h('strong', {}, 'No frag movie yet'), h('span', {}, 'Build one below.')),
       cur && h('div', { class: 'player-bar' }, h('span', { class: 'mono' }, cur.name), h('span', { style: { flex: 1 } }), h('span', { class: 'dim' }, bytes(cur.bytes))));
     fill(listCard, 

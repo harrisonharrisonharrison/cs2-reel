@@ -221,6 +221,7 @@ export function createServer({ loadCfg = () => loadConfig(), port = DEFAULT_PORT
         if (!ids.length) throw new HttpError(400, 'Choose at least one match.');
         for (const id of ids) {
           if (!isMatchId(id) || !fs.existsSync(path.join(matchDir(cfg, id), 'clips.json'))) throw new HttpError(404, `No parsed match ${id}`);
+          if (type === 'reel' && !fs.existsSync(path.join(matchDir(cfg, id), 'recording', 'recording.json'))) throw new HttpError(409, `Nothing recorded yet for ${id}: record it first.`);
         }
         const best = truthy(body.best);
         const verb = { record: 'Record', render: 'Render', reel: 'Build reel' }[type];

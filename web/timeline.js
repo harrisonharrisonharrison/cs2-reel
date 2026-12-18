@@ -73,6 +73,7 @@ export function timelineView(root, matchId) {
   const playBtn = h('button', { class: 'btn', title: 'Play the song from the reel\'s start (space)' }, '▶ Play');
   const timeLabel = h('span', { class: 'mono dim tl-time' }, '0:00.00');
   const zoom = h('input', { type: 'range', min: 8, max: 240, value: pps, 'aria-label': 'Zoom', class: 'tl-zoom' });
+  const fitBtn = h('button', { class: 'btn ghost small', title: 'Fit the reel in view' }, 'Fit');
   const buildBtn = h('button', { class: 'btn primary' }, 'Build reel');
   const clearBtn = h('button', { class: 'btn ghost' }, 'Clear pins');
   const info = h('div', { class: 'tl-info' });
@@ -89,7 +90,7 @@ export function timelineView(root, matchId) {
   fill(root,
     h('div', { class: 'page-head' },
       h('div', {}, h('h1', {}, 'Beat timeline'), h('div', { class: 'sub' }, 'Drag a kill onto a beat to pin it there. The lit parts of the song are where it can go; the rest of the reel is planned around your pins.')),
-      h('div', { class: 'actions' }, matchPick)),
+      h('div', { class: 'actions' }, h('label', { class: 'small-check' }, 'Match'), matchPick)),
     body);
 
   // ---------- data ----------
@@ -157,7 +158,7 @@ export function timelineView(root, matchId) {
       h('label', { class: 'small-check' }, 'Song'), songPick,
       h('label', { class: 'small-check', title: 'Lay out only the highlight clips (reel-best.mp4)' }, bestBox, 'highlights only'),
       h('span', { class: 'spacer' }),
-      data.song?.duration ? [playBtn, timeLabel, h('span', { class: 'dim', style: { marginLeft: '8px' } }, 'zoom'), zoom] : null,
+      data.song?.duration ? [playBtn, timeLabel, h('span', { class: 'dim', style: { marginLeft: '8px' } }, 'zoom'), zoom, fitBtn] : null,
       h('span', { class: 'spacer' }),
       clearBtn, buildBtn);
     clearBtn.disabled = !data.pins?.length;
@@ -194,7 +195,13 @@ export function timelineView(root, matchId) {
     drawPins();
     drawPreview();
     resize();
+    if (!placed) {
+      placed = true;
+      const visible = scroller.clientWidth / pps;
+      if (data.offset < scroller.scrollLeft / pps || data.offset > scroller.scrollLeft / pps + visible * 0.8) scroller.scrollLeft = Math.max(0, (data.offset - 1) * pps);
+    }
   }
+  let placed = false;
 
   function chip(text, title = '', cls = '') {
     return h('span', { class: `tl-chip ${cls}`, title }, text);
@@ -357,7 +364,8 @@ export function timelineView(root, matchId) {
         ctx.font = '11px system-ui, sans-serif';
       }
     };
-    for (const [n, t] of song.phrases.entries()) if (visible(t)) flag(t, 'rgba(245,166,35,0.55)', pps >= 25 ? `P${n + 1}` : '');
+    const under = (t) => song.drops.concat(song.lifts).some((d) => Math.abs(d - t) < 0.05); // a drop starts a phrase too: its flag wins
+    for (const [n, t] of song.phrases.entries()) if (visible(t) && !under(t)) flag(t, 'rgba(245,166,35,0.55)', pps >= 25 ? `P${n + 1}` : '');
     for (const t of song.lifts) if (visible(t)) flag(t, C.lift, 'lift');
     for (const t of song.drops) if (visible(t)) flag(t, C.drop, 'DROP');
 
@@ -448,7 +456,7 @@ export function timelineView(root, matchId) {
     const w = seg.length * pps;
     const y = REEL_Y + 8;
     const hgt = REEL - 16;
-    const isHover = hover?.seg === seg && !drag;
+    const isHover = (hover?.seg === seg && !drag) || (previewSeg && previewSeg.kind === seg.kind && previewSeg.index === seg.index && previewSeg.name === seg.name);
     // what the sync trimmed off, as a faint ghost on either side
     if (!ghost && seg.kind === 'clip') {
       ctx.fillStyle = 'rgba(255,255,255,0.035)';
@@ -725,6 +733,17 @@ export function timelineView(root, matchId) {
     load();
   });
   zoom.addEventListener('input', () => setZoom(Number(zoom.value)));
+  fitBtn.addEventListener('click', fit);
+  /** The whole reel (and a little either side) in view. */
+  function fit() {
+    if (!data?.song) return;
+    pps = Math.max(8, Math.min(240, (scroller.clientWidth - 40) / (data.reelLength + 2)));
+    zoom.value = pps;
+    localStorage.setItem('cs2reel.pps', String(pps));
+    resize();
+    scroller.scrollLeft = Math.max(0, (data.offset - 1) * pps);
+    draw();
+  }
   function setZoom(v, anchorX = scroller.clientWidth / 2) {
     const t = tOf(anchorX);
     pps = Math.max(8, Math.min(240, v));

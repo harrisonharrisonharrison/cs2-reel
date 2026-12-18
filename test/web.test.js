@@ -195,6 +195,7 @@ test('job requests are checked before they are queued', async () => {
     assert.equal((await call('POST', '/api/jobs', { type: 'fetch', shareCode: 'nope' })).status, 400);
     assert.equal((await call('POST', '/api/jobs', { type: 'record', matchIds: [FAILED] })).status, 404, 'not parsed');
     assert.equal((await call('POST', '/api/jobs', { type: 'record', matchIds: [] })).status, 400);
+    assert.equal((await call('POST', '/api/jobs', { type: 'reel', matchIds: [PARSED] })).status, 409, 'nothing recorded');
     assert.match((await call('POST', '/api/jobs', { type: 'reel', matchIds: [RENDERED], music: 'no-such-song' })).data.error, /No song/);
     assert.equal((await call('POST', '/api/jobs', { type: 'fragmovie', since: 'yesterday' })).status, 400);
     assert.equal((await call('POST', '/api/jobs', { type: 'rm -rf' })).status, 400);
