@@ -150,7 +150,14 @@ drawn after scaling, so their text is never stretched.
 from the kill feed and the demo playback bar (`demo_ui_mode 0`), turns X-ray and voice off, and
 mutes music. They're sent again once the demo has loaded. If the playback bar still shows up in
 your clips, add `"demoui"` to `record.demoLoadedCommands`: it toggles the bar, so it hides it
-when the demo opens with the bar showing.
+when the demo opens with the bar showing. The build and date text CS2 draws in the bottom-left
+corner is always turned off (`r_show_build_info 0`), whatever `gameCommands` says.
+
+**Sound and the ending.** The finished sound is brought to `reel.loudness` (−14 LUFS, the level
+YouTube plays at) with one gain for the whole reel, and a limiter keeps peaks under `reel.truePeak`
+(−1 dB), so loud moments like gunfire over a drop never clip. Set `"loudness": null` to leave the mix
+as it is. At the very end, the last frame holds for `reel.endHoldSeconds` (1 s) while the picture
+fades to black over `reel.endFadeSeconds` (1.5 s), together with the music.
 
 **`-insecure` matters:** HLAE injects into the game, so CS2 must run with `-insecure` (cs2-reel
 always adds it), which keeps it off VAC-secured servers. Close this CS2 before you go back to

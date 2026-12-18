@@ -139,7 +139,11 @@
     "titleCard": true,
     "labels": true,
     "fontFile": "",
-    "stretch": false
+    "stretch": false,
+    "loudness": -14,
+    "truePeak": -1,
+    "endHoldSeconds": 1,
+    "endFadeSeconds": 1.5
   },
   "cleanup": {
     "deleteStagedDemo": true,

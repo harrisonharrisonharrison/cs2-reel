@@ -57,7 +57,7 @@ async function render(fx, slow) {
   const clip = path.join(tmp, 'clip.mp4');
   execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=black:s=320x180:r=240:d=2', '-f', 'lavfi', '-i', 'color=white:s=16x180:r=240:d=2',
     '-filter_complex', "[0][1]overlay=x='t*600':y=0", '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '0', '-pix_fmt', 'yuv420p', clip]);
-  const reel = { ...loadConfig('none.json').reel, width: 320, height: 180, fps: 60, preset: 'ultrafast', crf: 0, titleCard: false, labels: false, fadeSeconds: 0 };
+  const reel = { ...loadConfig('none.json').reel, width: 320, height: 180, fps: 60, preset: 'ultrafast', crf: 0, titleCard: false, labels: false, fadeSeconds: 0, endHoldSeconds: 0, endFadeSeconds: 0 };
   const out = path.join(tmp, 'out.mp4');
   const r = await buildVideo({ title: null, segments: [{ video: clip, audio: null, captureFps: 240, slow }], workDir: path.join(tmp, 'w'), out, reel, effects: fx, log: () => {} });
   return { tmp, out, r };

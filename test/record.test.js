@@ -78,6 +78,7 @@ test('records every clip on its ticks, then builds the reel', { timeout: 120_000
     const loaded = game.commands.indexOf('demo_pause'); // first pause: the demo has just loaded
     const firstRecord = game.commands.indexOf('mirv_streams record start');
     assert.ok(game.commands.slice(loaded, firstRecord).includes('demo_ui_mode 0'), 'playback bar hidden again after the demo loads');
+    assert.ok(game.commands.slice(0, firstRecord).includes('r_show_build_info 0'), 'build info text hidden');
     assert.ok(game.commands.some((c) => c.startsWith('demo_gototick 8872')), 'seeks back for the earlier clip');
     assert.ok(!fs.existsSync(path.join(outDir, 'takes')), 'take folders are cleaned up');
     assert.deepEqual(game.playedDemos, [path.join(stagedDir, 'cs2reel_123.dem')], 'played the staged copy');
@@ -87,7 +88,7 @@ test('records every clip on its ticks, then builds the reel', { timeout: 120_000
 
     const reelFile = path.join(tmp, 'reel.mp4');
     const { seconds } = await buildReel(p, manifest, { recordingDir: outDir, out: reelFile, reel: cfg.reel, log: () => {} });
-    const expected = cfg.reel.titleSeconds + p.clips.reduce((s, c) => s + c.durationSeconds, 0);
+    const expected = cfg.reel.titleSeconds + p.clips.reduce((s, c) => s + c.durationSeconds, 0) + cfg.reel.endHoldSeconds;
     assert.ok(Math.abs(seconds - expected) < 0.5, `reel is ${seconds}s, expected about ${expected}s`);
     assert.ok(Math.abs(duration(reelFile) - seconds) < 0.01);
     const streams = execFileSync('ffprobe', ['-v', 'error', '-show_entries', 'stream=codec_type,width,height', '-of', 'csv=p=0', reelFile]).toString();

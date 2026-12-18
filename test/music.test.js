@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { loadConfig } from '../src/config.js';
-import { buildVideo } from '../src/record/reel.js';
+import { buildVideo, masterFilter } from '../src/record/reel.js';
 import { DEFAULT_MUSIC, beatTargets, findSong, flashFilters, outBetween, planSync, songBeats, songOffset, syncInfo } from '../src/music.js';
 
 const FPS = 30;
@@ -222,6 +222,51 @@ test('in the finished video, the synced kills land on the beat', { timeout: 120_
     const streams = execFileSync('ffprobe', ['-v', 'error', '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', out]).toString();
     assert.match(streams, /video/);
     assert.match(streams, /audio/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('the finished sound is brought to the target loudness, with peaks limited and no delay', () => {
+  assert.equal(masterFilter(-6.1, { loudness: -14, truePeak: -1 }), 'volume=-7.90dB,alimiter=limit=0.8414:level=0:latency=1:attack=5:release=50');
+  assert.match(masterFilter(null, { loudness: -14 }), /^volume=0\.00dB,/, 'silence: no gain');
+  assert.equal(masterFilter(-20, { loudness: null }), 'anull');
+});
+
+test('a loud mix comes out at -14 LUFS without clipping, in sync, and the picture fades out at the end', { timeout: 120_000 }, async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cs2reel-master-'));
+  try {
+    const cfg = loadConfig(path.join(tmp, 'none.json'));
+    const reel = { ...cfg.reel, width: 160, height: 90, fps: FPS, preset: 'ultrafast', titleCard: false, labels: false, fadeSeconds: 0 };
+    // a bright clip whose sound is a loud tone with one click at 2 s
+    const video = path.join(tmp, 'c.mp4');
+    const audio = path.join(tmp, 'c.wav');
+    execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=white:s=160x90:r=60:d=4', '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', video]);
+    execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', "aevalsrc='0.3*sin(2*PI*200*t)+if(between(t,2,2.002),0.9,0)':s=48000:d=4", '-ac', '2', audio]);
+    const song = path.join(tmp, 's.wav');
+    execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=f=330:d=30', '-af', 'volume=8', song]);
+    const out = path.join(tmp, 'o.mp4');
+    const result = await buildVideo({
+      title: null, segments: [{ video, audio, label: null, captureFps: 60, slow: [], sync: { kills: [], syncKills: [], keyKill: null } }],
+      workDir: path.join(tmp, 'w'), out, reel, effects: { ...cfg.effects, motionBlur: false },
+      music: { song, beats: beats({ duration: 30 }), settings: { ...DEFAULT_MUSIC, sync: false } }, log: () => {},
+    });
+    assert.ok(Math.abs(result.seconds - (4 + reel.endHoldSeconds)) < 0.05, `${result.seconds}s`);
+    const err = spawnSync('ffmpeg', ['-hide_banner', '-nostats', '-i', out, '-af', 'ebur128=peak=true:framelog=quiet', '-f', 'null', '-'], { encoding: 'utf8' }).stderr;
+    const lufs = Number(err.match(/I:\s+(-?[\d.]+) LUFS/)[1]);
+    const peak = Number([...err.matchAll(/Peak:\s+(-?[\d.]+) dBFS/g)].at(-1)[1]);
+    assert.ok(Math.abs(lufs + 14) < 1, `${lufs} LUFS`);
+    assert.ok(peak <= -0.5, `true peak ${peak} dBFS`);
+    // the click (game sound) is still at 2 s: mastering adds no delay
+    const pcm = execFileSync('ffmpeg', ['-v', 'error', '-i', out, '-af', 'highpass=f=3000', '-ac', '1', '-f', 's16le', '-']);
+    const s = new Int16Array(pcm.buffer, pcm.byteOffset, pcm.length / 2);
+    let at = 0;
+    for (let i = 1; i < s.length; i++) if (Math.abs(s[i]) > Math.abs(s[at])) at = i;
+    assert.ok(Math.abs(at / 48000 - 2) < 0.01, `click at ${at / 48000}s`);
+    // bright through the clip, black at the very end
+    const gray = execFileSync('ffmpeg', ['-v', 'error', '-i', out, '-vf', 'scale=1:1', '-f', 'rawvideo', '-pix_fmt', 'gray', '-']);
+    assert.ok(gray[Math.round(2 * FPS)] > 200, 'clip untouched');
+    assert.ok(gray.at(-1) < 20, `ends dark (${gray.at(-1)})`);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

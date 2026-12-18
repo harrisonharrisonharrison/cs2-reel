@@ -83,6 +83,10 @@ const DEFAULTS = {
     fontFile: '',
     keepWork: false,
     stretch: false, // fill the frame instead of adding black bars (4:3 recordings → stretched 16:9)
+    loudness: -14, // LUFS of the finished sound (YouTube's level); null leaves the mix as it is
+    truePeak: -1, // dB: a limiter keeps peaks under this, so nothing clips
+    endHoldSeconds: 1, // the last frame holds this long at the very end...
+    endFadeSeconds: 1.5, // ...while the picture fades to black over this long
   },
 };
 

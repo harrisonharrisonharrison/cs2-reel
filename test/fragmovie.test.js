@@ -80,7 +80,7 @@ test('builds the frag movie', async () => {
     const out = path.join(f.tmp, 'movie.mp4');
     const r = await buildFragMovie(f.cfg, { out, log: () => {} });
     assert.equal(r.clips, 3);
-    assert.ok(Math.abs(r.seconds - (1 + 3)) < 0.3, `${r.seconds}s`);
+    assert.ok(Math.abs(r.seconds - (1 + 3 + f.cfg.reel.endHoldSeconds)) < 0.3, `${r.seconds}s`);
     assert.ok(!fs.existsSync(path.join(f.cfg.dataDir, 'fragmovies', 'work')));
   } finally {
     f.done();

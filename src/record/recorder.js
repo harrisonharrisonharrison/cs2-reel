@@ -76,6 +76,7 @@ export function setupCommands(record, takesDir) {
     'mirv_streams record screen enabled 1',
     `mirv_streams record fps ${record.fps}`,
     'mirv_streams record startMovieWav 1',
+    'r_show_build_info 0', // the build/date text in the bottom-left corner
     ...record.gameCommands,
   ];
 }

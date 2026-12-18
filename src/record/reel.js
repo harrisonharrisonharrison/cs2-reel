@@ -15,7 +15,7 @@ const FONT_CANDIDATES = [
   '/System/Library/Fonts/Supplemental/Arial Bold.ttf',
 ];
 
-function run(bin, args, { cwd } = {}) {
+function run(bin, args, { cwd, stderr = false } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(bin, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
@@ -23,7 +23,7 @@ function run(bin, args, { cwd } = {}) {
     child.stdout.on('data', (d) => (out += d));
     child.stderr.on('data', (d) => (err += d));
     child.on('error', (e) => reject(new Error(`Could not run ${bin}: ${e.message}`)));
-    child.on('close', (code) => (code === 0 ? resolve(out) : reject(new Error(`${bin} failed (${code}):\n${err.slice(-2000)}`))));
+    child.on('close', (code) => (code === 0 ? resolve(stderr ? err : out) : reject(new Error(`${bin} failed (${code}):\n${err.slice(-2000)}`))));
   });
 }
 
@@ -50,10 +50,38 @@ export function fitFilter({ width: W, height: H, fps, stretch = false }) {
   return `${scale},setsar=1,fps=${fps}`;
 }
 
+/** Integrated loudness (LUFS) of an audio file, or null for silence. */
+async function loudnessOf(ffmpeg, file, cwd) {
+  const err = await run(ffmpeg, ['-hide_banner', '-nostats', '-i', file, '-af', 'ebur128=framelog=quiet', '-f', 'null', '-'], { cwd, stderr: true });
+  const m = [...err.matchAll(/\bI:\s+(-?[\d.]+|-inf)\s+LUFS/g)].at(-1);
+  const v = m ? Number(m[1]) : NaN;
+  return Number.isFinite(v) && v > -60 ? v : null;
+}
+
+/**
+ * The finishing filter for the mixed sound: a fixed gain to reel.loudness (LUFS, measured over the
+ * whole reel, so quiet and loud moments keep their difference), then a limiter that keeps peaks
+ * under reel.truePeak (dB). Nothing changes if loudness is null.
+ */
+export function masterFilter(measured, { loudness = -14, truePeak = -1 } = {}) {
+  if (loudness == null || loudness === false) return 'anull';
+  const gain = measured == null ? 0 : loudness - measured;
+  // a little under the ceiling: AAC encoding overshoots sample peaks by up to ~0.5 dB
+  const limit = Math.min(1, Math.max(0.0625, 10 ** ((truePeak - 0.5) / 20)));
+  // level=0: no auto gain (alimiter's default would push it back up); latency=1: no delay
+  return `volume=${gain.toFixed(2)}dB,alimiter=limit=${limit.toFixed(4)}:level=0:latency=1:attack=5:release=50`;
+}
+
 // ffmpeg reads a fade of length 0 as "the default length", so no fade means no filter.
 function fades(filter, seconds, total) {
-  if (!(seconds > 0)) return [];
-  return [`${filter}=in:st=0:d=${seconds}`, `${filter}=out:st=${Math.max(0, total - seconds)}:d=${seconds}`];
+  return fadeInOut(filter, seconds, seconds, total);
+}
+
+function fadeInOut(filter, inSeconds, outSeconds, total) {
+  return [
+    inSeconds > 0 && `${filter}=in:st=0:d=${inSeconds}`,
+    outSeconds > 0 && `${filter}=out:st=${Math.max(0, total - outSeconds)}:d=${outSeconds}`,
+  ].filter(Boolean);
 }
 
 export function clipLabel(clip) {
@@ -164,12 +192,16 @@ export async function buildVideo({ title, segments, workDir, out, reel, effects,
         log(`slow motion at ${speed}× needs record.fps of at least ${Math.ceil(fps / speed)} to stay smooth (this clip: ${segment.captureFps ?? '?'} fps)`);
       }
       // exactly this many frames, so the clips after it start where the music sync planned
-      const d = frames / fps;
+      const last = i === segments.length - 1;
+      // the reel's end: the last frame holds while the picture fades to black
+      const hold = last ? Math.max(0, Math.round((reel.endHoldSeconds ?? 0) * fps)) : 0;
+      const d = (frames + hold) / fps;
       const f = Math.min(reel.fadeSeconds, d / 4);
+      const endFade = last ? Math.min(Math.max(f, reel.endFadeSeconds ?? 0), d / 2) : f;
       const notes = [ranges.length && `${ranges.length} slow-motion moment(s)`, synced && `kill on the ${synced.kind} at ${synced.kill.toFixed(2)}s`].filter(Boolean);
       log(`video: part ${n}/${segments.length} (${d.toFixed(1)}s${notes.length ? `, ${notes.join(', ')}` : ''})`);
 
-      const vf = [fit, 'tpad=stop_mode=clone:stop_duration=1'];
+      const vf = [fit, `tpad=stop_mode=clone:stop_duration=${(1 + hold / fps).toFixed(3)}`];
       if (reel.labels && text && segment.label) {
         const name = `label_${n}.txt`;
         fs.writeFileSync(path.join(workDir, name), segment.label);
@@ -179,8 +211,8 @@ export async function buildVideo({ title, segments, workDir, out, reel, effects,
         // a quick white flash on the kill: strong on a drop, short and faint on other beats
         vf.push(...flashFilters(synced.kind, synced.kill - sync.segments[i].startFrame / fps, fps, music?.settings));
       }
-      vf.push(...fades('fade', f, d));
-      const af = ['apad', ...fades('afade', f, d)].join(',');
+      vf.push(...fadeInOut('fade', f, endFade, d));
+      const af = ['apad', ...fadeInOut('afade', f, endFade, d)].join(',');
       const filter = [...graph, `[vfx]${vf.join(',')}[v]`, `[afx]${af}[a]`].join(';');
 
       const seg = `seg_${String(n).padStart(3, '0')}`;
@@ -188,7 +220,7 @@ export async function buildVideo({ title, segments, workDir, out, reel, effects,
       await run(reel.ffmpegPath, ['-y', ...cut, '-i', segment.video,
         ...(segment.audio ? [...cut, '-i', segment.audio] : ['-f', 'lavfi', '-t', src.toFixed(3), '-i', 'anullsrc=r=48000:cl=stereo']),
         '-filter_complex', filter,
-        '-map', '[v]', '-frames:v', String(frames), '-t', d.toFixed(4), ...videoEnc, `${seg}.mp4`,
+        '-map', '[v]', '-frames:v', String(frames + hold), '-t', d.toFixed(4), ...videoEnc, `${seg}.mp4`,
         '-map', '[a]', '-t', d.toFixed(4), ...audioEnc, `${seg}.wav`], { cwd: workDir });
       parts.push(seg);
     }
@@ -200,16 +232,23 @@ export async function buildVideo({ title, segments, workDir, out, reel, effects,
     await run(reel.ffmpegPath, ['-y', '-f', 'concat', '-safe', '0', '-i', 'video.txt', '-c', 'copy', 'joined.mp4'], { cwd: workDir });
     await run(reel.ffmpegPath, ['-y', '-f', 'concat', '-safe', '0', '-i', 'audio.txt', '-c', 'copy', 'joined.wav'], { cwd: workDir });
     const length = await durationOf(reel.ffprobePath, path.join(workDir, 'joined.mp4'));
-    const finish = ['-map', '0:v', '-map', '[a]', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2', '-t', length.toFixed(4), '-movflags', '+faststart', outAbs];
+    // the sound is mixed as 32-bit float (it can't clip there), measured, then mastered once
+    const mixed = ['-map', '[a]', '-c:a', 'pcm_f32le', '-ar', '48000', '-ac', '2', '-t', length.toFixed(4), 'mix.wav'];
     let musicInfo = null;
     if (!music) {
-      await run(reel.ffmpegPath, ['-y', '-i', 'joined.mp4', '-i', 'joined.wav', '-filter_complex', '[1:a]anull[a]', ...finish], { cwd: workDir });
+      await run(reel.ffmpegPath, ['-y', '-i', 'joined.wav', '-filter_complex', '[0:a]anull[a]', ...mixed], { cwd: workDir });
     } else {
       const m = music.settings ?? {};
-      const fadeOut = Math.min(m.fadeOutSeconds ?? 2.5, length / 2);
-      const songAudio = [`[2:a]aresample=48000,volume=${m.volume ?? 0.9}`, fadeOut > 0 && `afade=t=out:st=${(length - fadeOut).toFixed(3)}:d=${fadeOut.toFixed(3)}`].filter(Boolean).join(',');
-      await run(reel.ffmpegPath, ['-y', '-i', 'joined.mp4', '-i', 'joined.wav', '-ss', String(sync.offset), '-i', music.song,
-        '-filter_complex', `[1:a]volume=${m.gameVolume ?? 0.45}[g];${songAudio}[m];[g][m]amix=inputs=2:duration=first:normalize=0[a]`, ...finish], { cwd: workDir });
+      const fadeOut = Math.min(Math.max(m.fadeOutSeconds ?? 2.5, reel.endFadeSeconds ?? 0), length / 2);
+      const songAudio = [`[1:a]aresample=48000,volume=${m.volume ?? 0.9}`, fadeOut > 0 && `afade=t=out:st=${(length - fadeOut).toFixed(3)}:d=${fadeOut.toFixed(3)}`].filter(Boolean).join(',');
+      await run(reel.ffmpegPath, ['-y', '-i', 'joined.wav', '-ss', String(sync.offset), '-i', music.song,
+        '-filter_complex', `[0:a]volume=${m.gameVolume ?? 0.45}[g];${songAudio}[m];[g][m]amix=inputs=2:duration=first:normalize=0[a]`, ...mixed], { cwd: workDir });
+    }
+    const measured = reel.loudness == null || reel.loudness === false ? null : await loudnessOf(reel.ffmpegPath, 'mix.wav', workDir);
+    await run(reel.ffmpegPath, ['-y', '-i', 'joined.mp4', '-i', 'mix.wav', '-map', '0:v', '-map', '1:a', '-af', masterFilter(measured, reel),
+      '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2', '-t', length.toFixed(4), '-movflags', '+faststart', outAbs], { cwd: workDir });
+    if (measured != null) log(`sound: ${measured.toFixed(1)} LUFS mixed → ${reel.loudness} LUFS, peaks held under ${reel.truePeak ?? -1} dB`);
+    if (music) {
       const kills = sync.segments.filter((s) => s.synced).map((s) => s.synced);
       musicInfo = { song: music.song, tempo: music.beats.tempo, offset: sync.offset, synced: kills.length, drops: sync.drops, kills };
       const withKill = segments.filter((s) => s.sync?.keyKill != null).length;
