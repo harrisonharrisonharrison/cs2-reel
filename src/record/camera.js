@@ -168,6 +168,27 @@ export class Track {
     return acc;
   }
 
+  /**
+   * Alive on this tick? Once a player is dead, the demo's position for them can follow their
+   * spectator camera around the map instead of their body, so nothing after death is used.
+   */
+  alive(tick) {
+    const r = this.row(tick);
+    return Boolean(r) && r.is_alive !== false && !(typeof r.health === 'number' && r.health <= 0);
+  }
+
+  /** The last tick at or before `tick` the player was alive (looking back up to `back` ticks). */
+  lastAlive(tick, back = 128) {
+    for (let t = Math.round(tick); t >= tick - back; t--) if (this.alive(t)) return t;
+    return null;
+  }
+
+  /** The first tick in [from, to] the player is dead, or Infinity. */
+  firstDead(from, to) {
+    for (let t = Math.round(from); t <= to; t++) if (!this.alive(t)) return t;
+    return Infinity;
+  }
+
   /** Distance walked (horizontally) between two ticks. */
   walked(from, to) {
     let total = 0;
@@ -315,15 +336,22 @@ export function smoothKeys(keys, radius = 3) {
   });
 }
 
-export function bulletCam(track, victim, K, cam, tickRate) {
+export function bulletCam(track, victim, K, cam, tickRate, { expectedDistance = null } = {}) {
   const bc = cam.bulletCam;
-  const from = track.eye(K);
-  const head = victim.eye(K);
-  const body = victim.origin(K);
+  // where the victim was when the shot hit: their last alive tick (on the kill tick itself they
+  // are already dead, and from then on their position can be their spectator camera's)
+  const Kv = victim.lastAlive(K, 16);
+  const Ks = track.lastAlive(K, 16);
+  if (Kv === null || Ks === null) return null;
+  const from = track.eye(Ks);
+  const head = victim.eye(Kv);
+  const body = victim.origin(Kv);
   if (!from || !head || !body) return null;
   const line = sub(head, from);
   const dist = len(line);
   if (dist < bc.minDistance) return null;
+  // the kill event says how far the shot went: if the positions disagree, don't fly anywhere
+  if (expectedDistance != null && Math.abs(dist - expectedDistance) > Math.max(80, 0.2 * expectedDistance)) return null;
   const dir = mul(line, 1 / dist);
   const stop = add(from, mul(dir, dist - bc.standOff));
   const side = mul({ x: -dir.y, y: dir.x, z: 0 }, 18); // a slight drift while the body falls
@@ -336,9 +364,10 @@ export function bulletCam(track, victim, K, cam, tickRate) {
   const post = Math.max(2, Math.round(bc.afterSeconds * tickRate));
   const wait = keysFor(K - pre, K, () => ({ ...from, ...aim }));
   const flight = keysFor(K, K + F, (t, u) => ({ ...lerp(from, stop, smooth(u)), ...aim }));
+  // watching the body go down where it fell (the game's ragdoll falls from there)
   const fall = keysFor(K + F, K + F + post, (t, u) => {
     const pos = add(stop, mul(side, smooth(u)));
-    const target = lerp(victim.eye(t) ?? head, add(victim.origin(t) ?? body, up(22)), smooth(u / 0.5));
+    const target = lerp(head, add(body, up(22)), smooth(u / 0.5));
     return { ...pos, ...lookAt(pos, target) };
   });
   return { keys: [...wait, ...flight.slice(1), ...fall.slice(1)], start: K - pre, end: K + F + post, arrive: K + F };
@@ -347,7 +376,8 @@ export function bulletCam(track, victim, K, cam, tickRate) {
 export function pullOut(track, K, cam, tickRate, limitTick) {
   const po = cam.pullOut;
   const S = K + Math.round(po.startAfterSeconds * tickRate);
-  const E = Math.min(limitTick, S + Math.round(po.seconds * tickRate));
+  // not past your death: from then on your position can be your spectator camera's
+  const E = Math.min(limitTick, S + Math.round(po.seconds * tickRate), track.firstDead(K, S + Math.round(po.seconds * tickRate)) - 1);
   if (E - S < tickRate / 4) return null;
   const eye0 = track.eye(S);
   const view0 = track.view(S);
@@ -437,8 +467,11 @@ export function planClipCamera(clip, { track, victims, leadIn, cam, tickRate = T
   }
 
   const bk = bullet === 'off' ? null : bulletCamKill(clip, cam, highlights, bullet === 'force');
-  if (bk && victims.get(bk.victimSteamId)) {
-    const shot = bulletCam(track, victims.get(bk.victimSteamId), bk.tick, cam, tickRate);
+  // bots all share steamid 0, so a bot victim's track would be every bot at once: no bullet cam
+  const victimTrack = bk && bk.victimSteamId && bk.victimSteamId !== '0' ? victims.get(bk.victimSteamId) : null;
+  if (bk && victimTrack && !victimTrack.ambiguous) {
+    const expectedDistance = typeof bk.distance === 'number' ? bk.distance / 0.0254 : null; // meters → units
+    const shot = bulletCam(track, victimTrack, bk.tick, cam, tickRate, { expectedDistance });
     if (shot && shot.start >= recordStartTick) {
       // starts in your eyes: a short blend from the live view, then off down the line
       shots.push({ move: 'bulletCam', start: shot.start, end: shot.end, blendIn: Math.round((shot.end - shot.start) / 8), blendOut: 0, keys: shot.keys });
@@ -467,13 +500,17 @@ export function readTracks(demoPath, ranges, steamIds) {
   const wanted = new Set();
   for (const [a, b] of ranges) for (let t = Math.max(1, Math.floor(a)); t <= b; t++) wanted.add(t);
   if (!wanted.size) return new Map();
-  const rows = demoparser.parseTicks(demoPath, ['X', 'Y', 'Z', 'yaw', 'pitch', 'duck_amount'], [...wanted].sort((x, y) => x - y), [...steamIds]);
+  const rows = demoparser.parseTicks(demoPath, ['X', 'Y', 'Z', 'yaw', 'pitch', 'duck_amount', 'is_alive'], [...wanted].sort((x, y) => x - y), [...steamIds]);
   const by = new Map();
   for (const r of rows) {
     if (!by.has(r.steamid)) by.set(r.steamid, []);
     by.get(r.steamid).push(r);
   }
-  return new Map([...by].map(([id, rs]) => [id, new Track(rs)]));
+  return new Map([...by].map(([id, rs]) => {
+    const track = new Track(rs);
+    track.ambiguous = track.ticks.length < rs.length; // several players under one id (bots)
+    return [id, track];
+  }));
 }
 
 /**

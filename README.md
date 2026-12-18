@@ -258,7 +258,11 @@ And during or after the clip:
   150 units away), the camera leaves your eyes as the shot is fired, flies down the line of the
   bullet, stops short of the victim and watches the body fall, in slow motion
   (`effects.slowMotionSpeed`, even with `effects.slowMotion` off). Never for wallbangs: the camera
-  would fly through the wall.
+  would fly through the wall. It flies to where the victim was on their last alive tick and stays
+  on that spot: once a player is dead, a demo's position for them can follow their spectator
+  camera around the map. It is skipped when those positions disagree with the distance in the kill
+  event, and for bot victims (bots all share one ID in a demo, so their positions can't be told
+  apart). The pull-out likewise stops if you die.
 - **Pull-out:** after the last kill of a big highlight (score 15 or more), the camera leaves your
   eyes and rises for a second before the next clip.
 

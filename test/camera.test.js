@@ -22,7 +22,7 @@ function tracks({ walk = 1 } = {}) {
 const roundEvents = [0, 5000, 10000, 15000].map((tick) => ({ event_name: 'round_start', tick }));
 
 function clip(index, round, startTick, { score = 12, kill = {} } = {}) {
-  const k = { tick: startTick + 160, victimSteamId: VICTIM, weapon: 'ak47', headshot: true, distance: 10, ...kill };
+  const k = { tick: startTick + 160, victimSteamId: VICTIM, weapon: 'ak47', headshot: true, distance: 600 * 0.0254, ...kill };
   return { index, round, startTick, endTick: startTick + 260, highlight: true, score, kills: [k], tags: [] };
 }
 
@@ -182,4 +182,53 @@ test('parsing a match again keeps the camera choices made in clips.json', async 
   assert.equal(fresh[0].camera, 'orbit');
   assert.equal(fresh[1].camera, undefined);
   fs.rmSync(path.dirname(file), { recursive: true });
+});
+
+test('bullet cam: pinned to where the victim died, even when the demo moves them afterwards', () => {
+  // from the kill tick on, the demo has the victim at their spectator camera, far away
+  const t = tracks();
+  const victimRows = [];
+  for (let tick = 0; tick <= 3000; tick++) {
+    const dead = tick >= 800;
+    victimRows.push({ tick, X: dead ? 4000 : tick + 600, Y: dead ? 3000 : 0, Z: dead ? 500 : 0, yaw: 180, pitch: 0, duck_amount: 0, is_alive: !dead });
+  }
+  t.set(VICTIM, new Track(victimRows));
+  const noscope = { weapon: 'awp', noscope: true, headshot: false, distance: 599 * 0.0254 };
+  const c = planCameras(plan([clip(1, 1, 640, { kill: noscope })]), { camera: cam({ leadInMoves: [] }), roundEvents }, { tracks: t }).get(1);
+  assert.deepEqual(c.moves, ['bulletCam']);
+  for (const [, x, y, z] of c.shots[0].keys) {
+    assert.ok(x >= 790 && x <= 1400 && Math.abs(y) < 20 && z < 80, `camera stays on the line to where the victim died: ${[x, y, z]}`);
+  }
+  // pointed at the death spot (x = 1399, at eye height) to the end
+  const [, x, y, z, pitch, yaw] = c.shots[0].keys.at(-1);
+  assert.ok(Math.abs(yaw) < 20 && pitch > -5, `looking at the body: yaw ${yaw}, pitch ${pitch} from ${[x, y, z]}`);
+});
+
+test('bullet cam: skipped when the positions disagree with the kill event, or the victim is a bot', () => {
+  const opts = { camera: cam({ leadInMoves: [] }), roundEvents };
+  const far = { weapon: 'awp', noscope: true, headshot: false, distance: 40 }; // 40 m = 1575 units, not 600
+  assert.equal(planCameras(plan([clip(1, 1, 640, { kill: far })]), opts, { tracks: tracks() }).size, 0);
+  const t = tracks();
+  t.get(VICTIM).ambiguous = true;
+  const noscope = { weapon: 'awp', noscope: true, headshot: false, distance: 599 * 0.0254 };
+  assert.equal(planCameras(plan([clip(1, 1, 640, { kill: noscope })]), opts, { tracks: t }).size, 0);
+});
+
+test('pull-out stops where you die', () => {
+  const t = tracks();
+  const me = [];
+  for (let tick = 0; tick <= 3000; tick++) {
+    const dead = tick >= 830; // traded 30 ticks after the last kill (800)
+    me.push({ tick, X: dead ? -3000 : tick, Y: 0, Z: dead ? 900 : 0, yaw: 0, pitch: 0, duck_amount: 0, is_alive: !dead });
+  }
+  t.set(ME, new Track(me));
+  const c = planCameras(plan([clip(1, 1, 640, { score: 20 })]), { camera: cam({ leadInMoves: [], pullOut: { ...DEFAULT_CAMERA.pullOut, startAfterSeconds: 0.1 } }), roundEvents }, { tracks: t }).get(1);
+  if (c) {
+    const shot = c.shots.find((s) => s.move === 'pullOut');
+    assert.ok(!shot || shot.end < 830, 'not past the death');
+    for (const [, x, , z] of shot?.keys ?? []) assert.ok(x > 0 && z < 300, 'never at the spectator camera');
+  }
+  // with the default start (0.3 s = 19 ticks after the kill) only 10 ticks are left: skipped
+  const d = planCameras(plan([clip(1, 1, 640, { score: 20 })]), { camera: cam({ leadInMoves: [] }), roundEvents }, { tracks: t }).get(1);
+  assert.equal(d, undefined);
 });
