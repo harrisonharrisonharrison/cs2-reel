@@ -11,6 +11,7 @@ import { processShareCode } from './pipeline.js';
 import { analyseDemo, listPlayers, readDemo } from './parse.js';
 import { matchPaths, readPlan, recordTarget, reelTarget, renderTarget } from './record/render.js';
 import { buildFragMovie } from './fragmovie.js';
+import { beatsFile, findSong, songBeats, songsIn } from './music.js';
 import { cameraTag, checkCameraChoices, planCameras } from './record/camera.js';
 import { HlaeLink } from './record/hlaeLink.js';
 import { hlaeArgs, writeAgent } from './record/launcher.js';
@@ -31,14 +32,19 @@ const HELP = `cs2-reel: fetch your CS2 demos and work out which moments to clip
   reel    <match id | x.clips.json>   join the recorded clips into reel.mp4 (needs ffmpeg)
   render  <match id | x.clips.json>   record, then reel
           --best: only the highlight clips (reel-best.mp4 for reel and render)
+          --music NAME: a song under the reel, with kills on the beat now and then; NAME is a
+          file, or a file name (or its start) in the music folder; "none" for no music
+          (default: music.file in config.json)
 
   highlights <match id | x.clips.json | demo.dem> [--steamid ID] [--all]
           rank a match's clips by score, with why, and the camera moves each gets [cam: …];
           --all lists clips below the bar too. Choose moves with "camera" in clips.json
   fragmovie [match ids…] [--top N] [--order build|date|score] [--since 30d]
-            [--min-score N] [--title TEXT] [--out file.mp4]
+            [--min-score N] [--title TEXT] [--out file.mp4] [--music NAME]
           the recorded highlights of all matches in one video; build (default) saves the
           best for last
+  beats [song | folder] [--force]     find the beats of a song, or every song in the music
+                                      folder (needs Python with librosa); cached per song
   hlae-command                        print the HLAE command line, to start CS2 yourself
 
   cleanup [match ids…] [--older-than 30d] [--clips | --all] [--dry-run] [--yes]
@@ -118,6 +124,8 @@ async function main() {
       since: { type: 'string' },
       'min-score': { type: 'string' },
       title: { type: 'string' },
+      music: { type: 'string' },
+      force: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
   });
@@ -173,7 +181,7 @@ async function main() {
       return;
 
     case 'reel':
-      await reelTarget(need(arg, 'reel <match id | clips.json>'), cfg, { onlyHighlights: values.best });
+      await reelTarget(need(arg, 'reel <match id | clips.json>'), cfg, { onlyHighlights: values.best, music: values.music });
       return;
 
     case 'highlights': {
@@ -201,13 +209,28 @@ async function main() {
         minScore: values['min-score'] != null ? Number(values['min-score']) : undefined,
         title: values.title,
         out: values.out,
+        music: values.music,
       });
       console.log(`done: ${file} (${clips} clips, ${seconds.toFixed(0)}s)`);
       return;
     }
 
+    case 'beats': {
+      const music = cfg.music;
+      const songs = arg && fs.existsSync(arg) && fs.statSync(arg).isDirectory() ? songsIn(arg) : arg ? [findSong(arg, music)] : songsIn(music.folder);
+      if (!songs.length) throw new Error(`No songs in ${path.resolve(arg ?? music.folder)}: put an mp3 there.`);
+      for (const song of songs) {
+        const b = songBeats(song, { music, ffmpegPath: cfg.reel.ffmpegPath, force: values.force });
+        const at = (t) => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`;
+        console.log(`${path.basename(song)}: ${b.tempo.toFixed(1)} BPM, ${at(b.duration)} long, ${b.beats.length} beats, ${b.downbeats.length} bars, ${b.accents.length} accents` +
+          (b.drops.length ? `, drops at ${b.drops.map(at).join(', ')}` : ', no drops'));
+        console.log(`  → ${beatsFile(song)}`);
+      }
+      return;
+    }
+
     case 'render': {
-      const { file } = await renderTarget(need(arg, 'render <match id | clips.json>'), cfg, { onlyHighlights: values.best });
+      const { file } = await renderTarget(need(arg, 'render <match id | clips.json>'), cfg, { onlyHighlights: values.best, music: values.music });
       console.log(`done: ${file}`);
       return;
     }

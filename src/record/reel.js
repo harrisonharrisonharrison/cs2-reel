@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { blendFrames, effectsGraph, slowRanges } from './effects.js';
+import { planSync, syncInfo, trimRanges } from '../music.js';
 
 const FONT_CANDIDATES = [
   'C:/Windows/Fonts/arialbd.ttf',
@@ -81,10 +82,13 @@ function drawText(file, { size, y, box = true }) {
 /**
  * Builds one video from a title card (optional) and segments.
  * @param title lines for the title card, or null for none
- * @param segments [{video, audio|null, label|null, slow?: [{start, end}], captureFps?}] with absolute paths
+ * @param segments [{video, audio|null, label|null, slow?: [{start, end}], captureFps?, sync?}] with absolute
+ *        paths; sync is what the music sync needs to know (music.js syncInfo)
  * @param effects cfg.effects: motion blur and slow motion (see effects.js)
+ * @param music null, or {song, beats, settings: cfg.music}: the song goes under the video, and now
+ *        and then a kill is moved onto a beat (music.js)
  */
-export async function buildVideo({ title, segments, workDir, out, reel, effects, log = console.log }) {
+export async function buildVideo({ title, segments, workDir, out, reel, effects, music = null, log = console.log }) {
   const { width: W, height: H, fps } = reel;
   if (!segments.length) throw new Error('Nothing to put in the video: no recorded clips.');
   fs.rmSync(workDir, { recursive: true, force: true });
@@ -106,7 +110,22 @@ export async function buildVideo({ title, segments, workDir, out, reel, effects,
     const fit = fitFilter(reel);
     const parts = [];
 
-    if (reel.titleCard && text && title?.length) {
+    const withTitle = Boolean(reel.titleCard && text && title?.length);
+    const speed = effects?.slowMotionSpeed ?? 0.25;
+
+    // every clip's length first: the music sync plans the whole video before any of it is made
+    const clips = [];
+    for (const segment of segments) {
+      const src = await durationOf(reel.ffprobePath, segment.video);
+      const slow = (segment.slow ?? [])
+        .map((r) => ({ start: Math.min(r.start, src), end: Math.min(r.end, src) }))
+        .filter((r) => r.end > r.start);
+      clips.push({ duration: src, slow, ...(segment.sync ?? { kills: [], keyKill: null }) });
+    }
+    const settings = { ...music?.settings, sync: Boolean(music && music.settings?.sync !== false) };
+    const sync = planSync(clips, music?.beats ?? { beats: [] }, { music: settings, fps, speed, startAt: withTitle ? reel.titleSeconds : 0 });
+
+    if (withTitle) {
       const filters = title.map((line, i) => {
         fs.writeFileSync(path.join(workDir, `title_${i}.txt`), line);
         const size = i === 0 ? Math.round(H / 11) : Math.round(H / 24);
@@ -125,12 +144,10 @@ export async function buildVideo({ title, segments, workDir, out, reel, effects,
     let warnedChoppy = false;
     for (const [i, segment] of segments.entries()) {
       const n = i + 1;
-      const src = await durationOf(reel.ffprobePath, segment.video);
-      const ranges = (segment.slow ?? [])
-        .map((r) => ({ start: Math.min(r.start, src), end: Math.min(r.end, src) }))
-        .filter((r) => r.end > r.start);
-      const speed = effects?.slowMotionSpeed ?? 0.25;
-      const { graph, outDuration: d } = effectsGraph({
+      const { trimStart, trimEnd, frames, synced } = sync.segments[i];
+      const src = clips[i].duration - trimStart - trimEnd;
+      const ranges = trimRanges(clips[i].slow, trimStart, src);
+      const { graph } = effectsGraph({
         duration: src,
         ranges,
         captureFps: segment.captureFps,
@@ -142,33 +159,52 @@ export async function buildVideo({ title, segments, workDir, out, reel, effects,
         warnedChoppy = true;
         log(`slow motion at ${speed}× needs record.fps of at least ${Math.ceil(fps / speed)} to stay smooth (this clip: ${segment.captureFps ?? '?'} fps)`);
       }
+      // exactly this many frames, so the clips after it start where the music sync planned
+      const d = frames / fps;
       const f = Math.min(reel.fadeSeconds, d / 4);
-      log(`video: part ${n}/${segments.length} (${d.toFixed(1)}s${ranges.length ? `, ${ranges.length} slow-motion moment(s)` : ''})`);
+      const notes = [ranges.length && `${ranges.length} slow-motion moment(s)`, synced && `kill on the ${synced.kind} at ${synced.kill.toFixed(2)}s`].filter(Boolean);
+      log(`video: part ${n}/${segments.length} (${d.toFixed(1)}s${notes.length ? `, ${notes.join(', ')}` : ''})`);
 
-      const vf = [fit];
+      const vf = [fit, 'tpad=stop_mode=clone:stop_duration=1'];
       if (reel.labels && text && segment.label) {
         const name = `label_${n}.txt`;
         fs.writeFileSync(path.join(workDir, name), segment.label);
         vf.push(`${drawText(name, { size: Math.round(H / 30), y: `h-${Math.round(H / 7)}` })}:enable='lt(t,${reel.labelSeconds})'`);
       }
       vf.push(...fades('fade', f, d));
-      const af = ['anull', ...fades('afade', f, d)].join(',');
+      const af = ['apad', ...fades('afade', f, d)].join(',');
       const filter = [...graph, `[vfx]${vf.join(',')}[v]`, `[afx]${af}[a]`].join(';');
 
       const seg = `seg_${String(n).padStart(3, '0')}.mp4`;
-      await run(reel.ffmpegPath, ['-y', '-i', segment.video,
-        ...(segment.audio ? ['-i', segment.audio] : ['-f', 'lavfi', '-t', src.toFixed(3), '-i', 'anullsrc=r=48000:cl=stereo']),
-        '-filter_complex', filter, '-map', '[v]', '-map', '[a]', '-t', d.toFixed(3), ...encode, seg], { cwd: workDir });
+      const cut = ['-ss', trimStart.toFixed(4), '-t', src.toFixed(4)];
+      await run(reel.ffmpegPath, ['-y', ...cut, '-i', segment.video,
+        ...(segment.audio ? [...cut, '-i', segment.audio] : ['-f', 'lavfi', '-t', src.toFixed(3), '-i', 'anullsrc=r=48000:cl=stereo']),
+        '-filter_complex', filter, '-map', '[v]', '-map', '[a]', '-frames:v', String(frames), '-t', d.toFixed(4), ...encode, seg], { cwd: workDir });
       parts.push(seg);
     }
 
     fs.writeFileSync(path.join(workDir, 'list.txt'), parts.map((p) => `file '${p}'`).join('\n'));
     const outAbs = path.resolve(out);
     fs.mkdirSync(path.dirname(outAbs), { recursive: true });
-    await run(reel.ffmpegPath, ['-y', '-f', 'concat', '-safe', '0', '-i', 'list.txt', '-c', 'copy', '-movflags', '+faststart', outAbs], { cwd: workDir });
+    const joined = music ? path.join(workDir, 'joined.mp4') : outAbs;
+    await run(reel.ffmpegPath, ['-y', '-f', 'concat', '-safe', '0', '-i', 'list.txt', '-c', 'copy', '-movflags', '+faststart', joined], { cwd: workDir });
+    let musicInfo = null;
+    if (music) {
+      const length = await durationOf(reel.ffprobePath, joined);
+      const m = music.settings ?? {};
+      const fadeOut = Math.min(m.fadeOutSeconds ?? 2.5, length / 2);
+      const songAudio = [`[1:a]aresample=48000,volume=${m.volume ?? 0.9}`, fadeOut > 0 && `afade=t=out:st=${(length - fadeOut).toFixed(3)}:d=${fadeOut.toFixed(3)}`].filter(Boolean).join(',');
+      await run(reel.ffmpegPath, ['-y', '-i', joined, '-ss', String(sync.offset), '-i', music.song,
+        '-filter_complex', `[0:a]volume=${m.gameVolume ?? 0.45}[g];${songAudio}[m];[g][m]amix=inputs=2:duration=first:normalize=0[a]`,
+        '-map', '0:v', '-map', '[a]', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-movflags', '+faststart', outAbs], { cwd: workDir });
+      const kills = sync.segments.filter((s) => s.synced).map((s) => s.synced);
+      musicInfo = { song: music.song, tempo: music.beats.tempo, offset: sync.offset, synced: kills.length, kills };
+      const onBeat = segments.filter((s) => s.sync?.keyKill != null).length;
+      log(`music: ${path.basename(music.song)} (${Math.round(music.beats.tempo)} BPM, from ${sync.offset.toFixed(1)}s): ${kills.length} of ${onBeat} kills on the beat`);
+    }
     const total = await durationOf(reel.ffprobePath, outAbs);
     log(`video: ${outAbs} (${total.toFixed(1)}s)`);
-    return { file: outAbs, seconds: total };
+    return { file: outAbs, seconds: total, music: musicInfo };
   }
 }
 
@@ -177,23 +213,27 @@ export function reelSegments(plan, recording, recordingDir, { onlyHighlights = f
   return recording.clips
     .map((rec) => ({ rec, clip: plan.clips.find((c) => c.index === rec.index) }))
     .filter(({ clip }) => !onlyHighlights || clip?.highlight)
-    .map(({ rec, clip }) => ({
-      video: path.resolve(recordingDir, rec.video),
-      audio: rec.audio ? path.resolve(recordingDir, rec.audio) : null,
-      label: clip ? clipLabel(clip) : null,
-      captureFps: recording.fps,
-      slow: slowRanges(clip, { startedAtTick: rec.startedAtTick, tickRate: plan.tickRate, effects, highlights, camera: rec.camera }),
-    }));
+    .map(({ rec, clip }) => {
+      const slow = slowRanges(clip, { startedAtTick: rec.startedAtTick, tickRate: plan.tickRate, effects, highlights, camera: rec.camera });
+      return {
+        video: path.resolve(recordingDir, rec.video),
+        audio: rec.audio ? path.resolve(recordingDir, rec.audio) : null,
+        label: clip ? clipLabel(clip) : null,
+        captureFps: recording.fps,
+        slow,
+        sync: syncInfo(clip, { startedAtTick: rec.startedAtTick, tickRate: plan.tickRate, camera: rec.camera, slow }),
+      };
+    });
 }
 
 /**
  * @param plan clips.json
  * @param recording recording.json (paths relative to recordingDir)
  */
-export async function buildReel(plan, recording, { recordingDir, out, reel, effects, highlights, log = console.log, onlyHighlights = false }) {
+export async function buildReel(plan, recording, { recordingDir, out, reel, effects, highlights, music = null, log = console.log, onlyHighlights = false }) {
   const segments = reelSegments(plan, recording, recordingDir, { onlyHighlights, effects, highlights });
   if (!segments.length) {
     throw new Error(onlyHighlights ? 'None of the recorded clips is a highlight.' : 'Nothing to put in the reel: no clips were recorded.');
   }
-  return buildVideo({ title: titleLines(plan), segments, workDir: path.join(recordingDir, 'reel-work'), out, reel, effects, log });
+  return buildVideo({ title: titleLines(plan), segments, workDir: path.join(recordingDir, 'reel-work'), out, reel, effects, music, log });
 }

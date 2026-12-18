@@ -4,6 +4,7 @@ import { recordMatch } from './recorder.js';
 import { buildReel } from './reel.js';
 import { cleanupAfterReel } from '../cleanup.js';
 import { rescorePlan } from '../highlights.js';
+import { resolveMusic } from '../music.js';
 
 /**
  * Where a match's files live. `target` is a match id from data/matches, or a clips.json path
@@ -47,19 +48,22 @@ export async function recordTarget(target, cfg, { onlyHighlights = false, ...opt
   return recordMatch(plan, { cfg, outDir: recordingDir, ...opts });
 }
 
-export async function reelTarget(target, cfg, { log = console.log, onlyHighlights = false } = {}) {
+export async function reelTarget(target, cfg, { log = console.log, onlyHighlights = false, music } = {}) {
   const paths = matchPaths(target, cfg);
   const { clipsPath, recordingDir, reelPath } = paths;
   const manifest = path.join(recordingDir, 'recording.json');
   if (!fs.existsSync(manifest)) throw new Error(`No recording yet for ${target}: run "record ${target}" first.`);
   const recording = JSON.parse(fs.readFileSync(manifest, 'utf8'));
   const out = onlyHighlights ? reelPath.replace(/\.mp4$/, '-best.mp4') : reelPath;
-  const result = await buildReel(readPlan(clipsPath, cfg), recording, { recordingDir, out, reel: cfg.reel, effects: cfg.effects, highlights: cfg.highlights, log, onlyHighlights });
+  const song = typeof music === 'object' ? music : resolveMusic(music, cfg, { log });
+  const result = await buildReel(readPlan(clipsPath, cfg), recording, { recordingDir, out, reel: cfg.reel, effects: cfg.effects, highlights: cfg.highlights, music: song, log, onlyHighlights });
   await cleanupAfterReel(paths, cfg, { log });
   return result;
 }
 
 export async function renderTarget(target, cfg, opts = {}) {
-  await recordTarget(target, cfg, opts);
-  return reelTarget(target, cfg, opts);
+  // the song first: a missing song or a beat-detection problem shows before a long recording
+  const music = typeof opts.music === 'object' ? opts.music : resolveMusic(opts.music, cfg, { log: opts.log });
+  await recordTarget(target, cfg, { ...opts, music: undefined });
+  return reelTarget(target, cfg, { ...opts, music });
 }

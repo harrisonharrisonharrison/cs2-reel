@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DEFAULT_CAMERA } from './record/camera.js';
+import { DEFAULT_MUSIC } from './music.js';
 
 const DEFAULTS = {
   steamId: '',
@@ -30,6 +31,8 @@ const DEFAULTS = {
   },
   // Camera moves around highlight clips (src/record/camera.js has every setting)
   camera: DEFAULT_CAMERA,
+  // A song under reels and frag movies, with a kill on the beat now and then (src/music.js)
+  music: DEFAULT_MUSIC,
   autoRender: false,
   cleanup: {
     deleteStagedDemo: true, // the demo copy in game/csgo/cs2reel, as soon as recording ends
@@ -108,6 +111,7 @@ export function loadConfig(file = process.env.CS2_REEL_CONFIG || 'config.json') 
     effects: { ...DEFAULTS.effects, ...fromFile.effects },
     cleanup: { ...DEFAULTS.cleanup, ...fromFile.cleanup },
     camera: mergeCamera(fromFile.camera),
+    music: { ...DEFAULT_MUSIC, ...fromFile.music },
     highlights: {
       ...DEFAULTS.highlights,
       ...fromFile.highlights,

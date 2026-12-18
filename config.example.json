@@ -85,6 +85,23 @@
     "freeModeCommand": "spec_mode 4",
     "eyeModeCommand": "spec_mode 2"
   },
+  "music": {
+    "file": "",
+    "folder": "music",
+    "python": "python",
+    "volume": 0.9,
+    "gameVolume": 0.45,
+    "offsetSeconds": 0,
+    "startOnDownbeat": true,
+    "fadeOutSeconds": 2.5,
+    "sync": true,
+    "minGapSeconds": 10,
+    "minScore": 0,
+    "minLeadSeconds": 1.5,
+    "minTailSeconds": 1.0,
+    "maxTrimSeconds": 2.0,
+    "onlyStrongBeats": false
+  },
   "autoRender": false,
   "record": {
     "hlaePath": "C:\\Program Files (x86)\\HLAE\\HLAE.exe",

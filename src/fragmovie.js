@@ -4,6 +4,7 @@ import path from 'node:path';
 import { readPlan } from './record/render.js';
 import { buildVideo, clipLabel } from './record/reel.js';
 import { slowRanges } from './record/effects.js';
+import { resolveMusic, syncInfo } from './music.js';
 
 function readJson(file) {
   try {
@@ -94,7 +95,7 @@ export function fragMovieLabel(item) {
   return `${item.map.replace(/^de_/, '')} · ${clipLabel(item.clip)}`;
 }
 
-export async function buildFragMovie(cfg, { out, top, order, sinceMs, matchIds, minScore, title, log = console.log } = {}) {
+export async function buildFragMovie(cfg, { out, top, order, sinceMs, matchIds, minScore, title, music, log = console.log } = {}) {
   const { items, notRecorded } = collectHighlights(cfg, { sinceMs, matchIds, minScore });
   if (notRecorded.length) {
     const matches = [...new Set(notRecorded.map((n) => n.matchId))];
@@ -112,13 +113,18 @@ export async function buildFragMovie(cfg, { out, top, order, sinceMs, matchIds, 
   const file = out ?? path.join(cfg.dataDir, 'fragmovies', `fragmovie-${stamp}.mp4`);
   const result = await buildVideo({
     title: lines,
-    segments: chosen.map((it) => ({
-      video: it.video,
-      audio: it.audio,
-      label: fragMovieLabel(it),
-      captureFps: it.captureFps,
-      slow: slowRanges(it.clip, { startedAtTick: it.startedAtTick, tickRate: it.tickRate, effects: cfg.effects, highlights: cfg.highlights, camera: it.camera }),
-    })),
+    segments: chosen.map((it) => {
+      const slow = slowRanges(it.clip, { startedAtTick: it.startedAtTick, tickRate: it.tickRate, effects: cfg.effects, highlights: cfg.highlights, camera: it.camera });
+      return {
+        video: it.video,
+        audio: it.audio,
+        label: fragMovieLabel(it),
+        captureFps: it.captureFps,
+        slow,
+        sync: syncInfo(it.clip, { startedAtTick: it.startedAtTick, tickRate: it.tickRate, camera: it.camera, slow }),
+      };
+    }),
+    music: typeof music === 'object' ? music : resolveMusic(music, cfg, { log }),
     effects: cfg.effects,
     workDir: path.join(cfg.dataDir, 'fragmovies', 'work'),
     out: file,

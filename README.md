@@ -12,7 +12,7 @@ Steam Web API ──► share code ──► Game Coordinator (bot) ──► de
 
 ## Setup
 
-Requires Node 20 or newer.
+Requires Node 20 or newer. Music in reels also needs Python 3 with librosa (see Music).
 
 ```bash
 npm install
@@ -321,6 +321,86 @@ highlights. The choices survive fetching the match again.
 first person as before. If the spectator modes are numbered differently in your CS2 build (the
 player's gun stays on screen during a move, or the view doesn't go back to first person), change
 `freeModeCommand` and `eyeModeCommand`.
+
+## Music
+
+A song can go under a match reel or a frag movie, and every now and then a kill lands exactly on a
+beat. Not every kill: most clips play out as they were recorded, and the beat hits stay special.
+
+**Setup (once):** install Python 3, then the beat detector's one library:
+
+```bash
+pip install -r tools/requirements.txt
+```
+
+**Use:** put an mp3 (or m4a, wav, flac, ogg) in the `music/` folder, then:
+
+```bash
+node src/cli.js beats                          # find the beats of every song in music/
+node src/cli.js reel 3230642215713767580 --music phonk
+node src/cli.js fragmovie --top 20 --music "drift.mp3"
+```
+
+`--music` takes a file path, a file name in `music/`, or just the start of one. Set `music.file` in
+`config.json` to use a song every time (`--music none` turns it off once). `render` checks the
+song before it starts recording, so a missing song or Python problem shows up right away.
+
+`beats` prints what it found, like `drift.mp3: 128.0 BPM, 2:47 long, 356 beats, 89 bars, 31 accents,
+drops at 0:45, 1:52`, and saves it next to the song as `drift.beats.json`. Reels do this on their own
+the first time a song is used; after that it comes from that file.
+
+**What the beat detector finds** (`tools/beats.py`, using librosa): every beat (to a few
+milliseconds), the bars (the first beat of every 4), accents (the hardest-hitting beats) and drops
+(bars after which the song gets much louder).
+
+**How kills get onto beats.** The reel goes clip by clip. When at least `minGapSeconds` (10) of video
+have passed since the last kill on a beat, the next clip's key kill is moved onto a nearby beat:
+a drop if one is in reach, else the start of a bar, else an accent, else any beat. The key kill is
+the slowed-down kill if the clip has one (a flick or a one tap), otherwise the last kill (the end of
+a multi-kill). The kill is only moved by trimming dead time:
+
+- the start of its clip, always keeping `minLeadSeconds` (1.5 s) before the kill, and
+- the end of the clip before it, always keeping `minTailSeconds` (1 s) after that clip's last kill.
+
+At most `maxTrimSeconds` (2 s) comes off either end. Nothing is sped up or slowed down for the
+music, nothing between kills is cut, a camera lead-in or pull-out is never trimmed, and if no beat
+is in reach the clip stays as it was. The song starts so that a bar begins exactly when the first
+clip does (`startOnDownbeat`), and fades out at the end. The game sound stays under it, quieter.
+
+The log says which kills landed on the beat:
+
+```
+video: part 4/12 (7.3s, 1 slow-motion moment(s), kill on the downbeat at 24.53s)
+music: drift.mp3 (128 BPM, from 1.9s): 4 of 12 kills on the beat
+```
+
+Settings, under `music`:
+
+```json
+"music": {
+  "file": "",
+  "folder": "music",
+  "python": "python",
+  "volume": 0.9,
+  "gameVolume": 0.45,
+  "offsetSeconds": 0,
+  "startOnDownbeat": true,
+  "fadeOutSeconds": 2.5,
+  "sync": true,
+  "minGapSeconds": 10,
+  "minScore": 0,
+  "minLeadSeconds": 1.5,
+  "minTailSeconds": 1.0,
+  "maxTrimSeconds": 2.0,
+  "onlyStrongBeats": false
+}
+```
+
+- More kills on the beat: lower `minGapSeconds`. Fewer: raise it.
+- `offsetSeconds` skips the song's intro; `minScore` keeps beat hits for the bigger clips.
+- `onlyStrongBeats: true` leaves out plain beats, so hits only land on bars, accents and drops.
+- `python`: the Python to run (`python` on Windows, `python3` elsewhere, or a full path).
+- `sync: false` keeps the music but doesn't move any kill.
 
 ## Disk space and cleanup
 

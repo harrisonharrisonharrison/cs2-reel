@@ -177,7 +177,9 @@ test('camera moves: the agent flies the shots and hands over to first person at 
     assert.deepEqual(first.camera, { moves: ['flyIn', 'pullOut'], slow: [] });
     assert.equal(second.camera, undefined);
 
-    const during = (a, b) => game.views.filter((v) => v.tick >= a && v.tick <= b);
+    // only the pass that was recorded: while loading, the demo may already have played past these ticks
+    const pass = game.views.slice(game.views.findLastIndex((v) => v.tick < 1800));
+    const during = (a, b) => pass.filter((v) => v.tick >= a && v.tick <= b);
     const flyIn = during(1888, 1960);
     assert.ok(flyIn.length > 5 && flyIn.every((v) => v.view), 'the agent sets the view through the fly-in');
     assert.ok(flyIn.slice(3).every((v) => v.mode === 4), 'free camera during the fly-in');
@@ -197,7 +199,7 @@ test('camera moves: the agent flies the shots and hands over to first person at 
     const pull = during(2304, 2380);
     assert.ok(pull.length && pull.every((v) => v.view), 'pull-out after the last kill');
     assert.ok(pull.at(-1).view.z > 130);
-    assert.ok(during(8900, 9300).every((v) => v.view === null), 'the next clip has no camera');
+    assert.ok(game.views.filter((v) => v.tick >= 8900 && v.tick <= 9300).every((v) => v.view === null), 'the next clip has no camera');
     assert.ok(game.commands.includes('spec_mode 4') && game.commands.includes('spec_mode 2'));
   } finally {
     game.stop();

@@ -3,3 +3,7 @@ data/
 config.json
 *.dem
 *.dem.bz2
+
+# songs and their beat files (music/README.md stays)
+music/*
+!music/README.md
