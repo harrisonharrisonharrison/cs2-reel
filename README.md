@@ -388,17 +388,24 @@ the first time a song is used; after that it comes from that file.
    there as the first clip starts). The one chosen puts the song's drops on the best kills in
    reach: a drop goes to a high-scoring clip if the timeline can get its kill there.
 2. **Drops on kills.** To get a kill onto a drop, dead time comes off the clips before it (as many
-   as it takes), so the kill hits exactly on the drop. A kill on a drop gets a short white flash
-   (`dropFlash`).
+   as it takes), so the kill hits exactly on the drop.
 3. **Beat hits now and then.** Between drops, when at least `minGapSeconds` (10) of video have
-   passed since the last kill on a beat, the next clip's key kill goes onto a nearby beat: a lift
-   or the start of a bar if one is in reach, else an accent, else any beat. These never knock a
-   drop off its kill.
+   passed since the last kill on a beat, one of the next clip's kills goes onto a nearby beat: a
+   lift or the start of a bar if one is in reach, else an accent, else any beat. These never knock
+   a drop off its kill.
 
-The key kill is the slowed-down kill if the clip has one (a flick or a one tap), otherwise the
-last kill (the end of a multi-kill). Kills are only moved by trimming dead time:
+**Which kills can land on a beat.** Only a clip's first kill, its last kill, or an HE grenade kill;
+the kills in the middle of a multi-kill play out as they happened. When more than one could land,
+the clip's key kill gets a little preference: the slowed-down one (a flick or a one tap), else the
+last (the end of a multi-kill).
 
-- the start of a clip, always keeping `minLeadSeconds` (1.5 s) before its kill, and
+**The flash.** Every kill that lands gets a quick white flash: on a drop a strong one (0.7 for about
+two frames, fading over two more; `dropFlash: false` turns it off), on any other beat a short, faint
+one (`beatFlash`, 0.35, for one frame and half that for the next; `0` turns it off).
+
+Kills are only moved by trimming dead time:
+
+- the start of a clip, always keeping `minLeadSeconds` (1.5 s) before its first kill, and
 - the end of a clip, always keeping `minTailSeconds` (1 s) after its last kill.
 
 At most `maxTrimSeconds` (2 s) comes off either end of a clip. Nothing is sped up or slowed down
@@ -434,7 +441,8 @@ Settings, under `music`:
   "maxTrimSeconds": 2.0,
   "onlyStrongBeats": false,
   "dropsFirst": true,
-  "dropFlash": true
+  "dropFlash": true,
+  "beatFlash": 0.35
 }
 ```
 
@@ -444,7 +452,9 @@ Settings, under `music`:
 - `python`: the Python to run (`python` on Windows, `python3` elsewhere, or a full path).
 - `sync: false` keeps the music but doesn't move any kill.
 - `dropsFirst: false` starts the song on its first bar after `offsetSeconds` and doesn't plan
-  around drops (they still count as the best beats to land on); `dropFlash: false` drops the flash.
+  around drops (they still count as the best beats to land on).
+- `dropFlash: false` turns off the drop flash; `beatFlash` sets how strong the beat flash is (0 to 1;
+  0.3–0.4 reads as a flicker, 0 turns it off).
 
 ## Disk space and cleanup
 

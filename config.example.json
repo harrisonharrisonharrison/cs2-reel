@@ -108,7 +108,8 @@
     "maxTrimSeconds": 2.0,
     "onlyStrongBeats": false,
     "dropsFirst": true,
-    "dropFlash": true
+    "dropFlash": true,
+    "beatFlash": 0.35
   },
   "autoRender": false,
   "record": {

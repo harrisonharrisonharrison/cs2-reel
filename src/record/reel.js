@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { blendFrames, effectsGraph, slowRanges } from './effects.js';
-import { planSync, syncInfo, trimRanges } from '../music.js';
+import { flashFilters, planSync, syncInfo, trimRanges } from '../music.js';
 
 const dropsIn = (beats, offset, length) => (beats.drops ?? []).filter((t) => t - offset > 0 && t - offset < length).length;
 
@@ -175,11 +175,9 @@ export async function buildVideo({ title, segments, workDir, out, reel, effects,
         fs.writeFileSync(path.join(workDir, name), segment.label);
         vf.push(`${drawText(name, { size: Math.round(H / 30), y: `h-${Math.round(H / 7)}` })}:enable='lt(t,${reel.labelSeconds})'`);
       }
-      if (synced?.kind === 'drop' && music?.settings?.dropFlash !== false) {
-        // a short white flash on the drop: bright for two frames, fading over two more
-        const at = synced.kill - sync.segments[i].startFrame / fps;
-        const box = (alpha, from, to) => `drawbox=x=0:y=0:w=iw:h=ih:color=white@${alpha}:t=fill:enable='between(t,${from.toFixed(4)},${to.toFixed(4)})'`;
-        vf.push(box(0.7, at, at + 1.5 / fps), box(0.3, at + 1.5 / fps, at + 3.5 / fps));
+      if (synced) {
+        // a quick white flash on the kill: strong on a drop, short and faint on other beats
+        vf.push(...flashFilters(synced.kind, synced.kill - sync.segments[i].startFrame / fps, fps, music?.settings));
       }
       vf.push(...fades('fade', f, d));
       const af = ['apad', ...fades('afade', f, d)].join(',');

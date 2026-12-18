@@ -8,7 +8,7 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { loadConfig } from '../src/config.js';
 import { buildVideo } from '../src/record/reel.js';
-import { DEFAULT_MUSIC, beatTargets, findSong, outBetween, planSync, songBeats, songOffset, syncInfo } from '../src/music.js';
+import { DEFAULT_MUSIC, beatTargets, findSong, flashFilters, outBetween, planSync, songBeats, songOffset, syncInfo } from '../src/music.js';
 
 const FPS = 30;
 // a song at 120 BPM: beats every 0.5 s from 0.25 s, a bar every 2 s, a drop at 30.25 s
@@ -144,12 +144,43 @@ test('beat kinds and where the song starts', () => {
   assert.equal(songOffset(b, { offsetSeconds: 10, startOnDownbeat: false }, 2.5), 10);
 });
 
-test('the key kill is the slowed-down one, else the last', () => {
+test('only the first kill, the last kill or an HE kill may land; the key kill is the slowed one of those, else the last', () => {
   const clip = { startTick: 1000, score: 12, kills: [{ tick: 1128 }, { tick: 1192 }, { tick: 1256 }] };
-  assert.equal(syncInfo(clip, { startedAtTick: 1000 }).keyKill, 4);
-  assert.equal(syncInfo(clip, { startedAtTick: 1000, slow: [{ start: 2.8, end: 3.2 }] }).keyKill, 3);
+  const info = syncInfo(clip, { startedAtTick: 1000 });
+  assert.deepEqual(info.syncKills, [2, 4], 'the middle kill plays out as it happened');
+  assert.equal(info.keyKill, 4);
+  assert.equal(syncInfo(clip, { startedAtTick: 1000, slow: [{ start: 1.8, end: 2.2 }] }).keyKill, 2);
+  assert.equal(syncInfo(clip, { startedAtTick: 1000, slow: [{ start: 2.8, end: 3.2 }] }).keyKill, 4, 'a slowed middle kill is not a candidate');
+  const he = { ...clip, kills: [clip.kills[0], { tick: 1192, weapon: 'hegrenade' }, clip.kills[2]] };
+  assert.deepEqual(syncInfo(he, { startedAtTick: 1000 }).syncKills, [2, 3, 4]);
+  assert.deepEqual(syncInfo({ startTick: 0, kills: [{ tick: 64 }] }, { startedAtTick: 0 }).syncKills, [1]);
   const cam = syncInfo(clip, { startedAtTick: 1000, camera: { moves: ['flyIn', 'pullOut'] } });
   assert.ok(cam.protectStart && cam.protectEnd);
+});
+
+test('a middle kill never lands on a beat, unless it is an HE kill', () => {
+  // the only beat in reach is 0.25 s before the middle kill
+  const b = { duration: 60, tempo: 120, beats: [3.15], strength: [0.5], downbeats: [], accents: [], drops: [] };
+  const base = { duration: 9, slow: [], kills: [2, 3.4, 6.5], keyKill: 6.5, score: 10 };
+  const plain = planSync([{ ...base, syncKills: [2, 6.5] }], b, { music: music(), fps: FPS });
+  assert.equal(plain.segments[0].synced, null);
+  assert.equal(plain.segments[0].trimStart, 0);
+  const he = planSync([{ ...base, syncKills: [2, 3.4, 6.5] }], b, { music: music(), fps: FPS });
+  const [s] = he.segments;
+  assert.equal(s.synced?.at, 3.4);
+  assert.ok(Math.abs(3.4 - s.trimStart - 3.15) < 1 / FPS, `trims ${s.trimStart}s`);
+  assert.ok(s.trimStart <= 2 - DEFAULT_MUSIC.minLeadSeconds + 1 / FPS, 'the first kill keeps its lead-up');
+});
+
+test('drops get the strong flash, other beats a short faint one', () => {
+  const alphas = (f) => f.map((x) => Number(x.match(/white@([\d.]+)/)[1]));
+  assert.deepEqual(alphas(flashFilters('drop', 1, 30, DEFAULT_MUSIC)), [0.7, 0.3]);
+  assert.deepEqual(alphas(flashFilters('downbeat', 1, 30, DEFAULT_MUSIC)), [0.35, 0.175]);
+  assert.deepEqual(alphas(flashFilters('beat', 1, 30, { ...DEFAULT_MUSIC, beatFlash: 0.4 })), [0.4, 0.2]);
+  assert.match(flashFilters('beat', 1, 30, DEFAULT_MUSIC).join(), /between\(t,0\.9833,1\.0167\)/, 'one frame, on the kill');
+  assert.deepEqual(flashFilters('drop', 1, 30, { ...DEFAULT_MUSIC, dropFlash: false }), []);
+  assert.deepEqual(flashFilters('beat', 1, 30, { ...DEFAULT_MUSIC, beatFlash: 0 }), []);
+  assert.deepEqual(flashFilters('drop', 1, 30, { ...DEFAULT_MUSIC, beatFlash: 0 }).length, 2, 'beatFlash leaves drops alone');
 });
 
 test('in the finished video, the synced kills land on the beat', { timeout: 120_000 }, async () => {
