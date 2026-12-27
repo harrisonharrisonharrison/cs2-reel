@@ -91,6 +91,19 @@
     "eyeSwitchTicks": 2,
     "smoothSeconds": 0.35
   },
+  "unreal": {
+    "scale": 2.54,
+    "mirrorY": true,
+    "offset": [0, 0, 0],
+    "camera": "director",
+    "fov": 106.26,
+    "padSeconds": 0.5,
+    "grenades": true,
+    "contentPath": "/Game/CS2Reel",
+    "playerMesh": "",
+    "meshYawOffset": -90,
+    "animations": {}
+  },
   "music": {
     "file": "",
     "folder": "music",

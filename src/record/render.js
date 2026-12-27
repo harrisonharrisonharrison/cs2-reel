@@ -18,11 +18,12 @@ export function matchPaths(target, cfg) {
       recordingDir: path.join(matchDir, 'recording'),
       reelPath: path.join(matchDir, 'reel.mp4'),
       cinematicsDir: path.join(matchDir, 'cinematics'),
+      unrealDir: path.join(matchDir, 'unreal'),
     };
   }
   if (String(target).endsWith('.json') && fs.existsSync(target)) {
     const base = String(target).replace(/(\.clips)?\.json$/, '');
-    return { clipsPath: path.resolve(target), recordingDir: path.resolve(`${base}.recording`), reelPath: path.resolve(`${base}.reel.mp4`), cinematicsDir: path.resolve(`${base}.cinematics`) };
+    return { clipsPath: path.resolve(target), recordingDir: path.resolve(`${base}.recording`), reelPath: path.resolve(`${base}.reel.mp4`), cinematicsDir: path.resolve(`${base}.cinematics`), unrealDir: path.resolve(`${base}.unreal`) };
   }
   throw new Error(`"${target}" is neither a match id in ${path.join(cfg.dataDir, 'matches')} nor a clips.json file.`);
 }

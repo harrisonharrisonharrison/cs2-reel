@@ -572,6 +572,88 @@ Settings, under `music`:
 - `dropFlash: false` turns off the drop flash; `beatFlash` sets how strong the beat flash is (0 to 1;
   0.3–0.4 reads as a flicker, 0 turns it off).
 
+## Unreal Engine
+
+`unreal` turns a match's clips into Level Sequences for Unreal Engine 5, for a better-looking
+render of the same moments. Everything comes from the demo, so it doesn't need CS2, HLAE or
+Source 2 Filmmaker, and it runs on any computer:
+
+```bash
+node src/cli.js unreal <match id>                 # every clip
+node src/cli.js unreal <match id> --best          # only the highlights
+node src/cli.js unreal <match id> --clip 3,7      # these clips
+node src/cli.js unreal demo.dem --steamid <id>    # a demo you have
+```
+
+It writes `data/matches/<id>/unreal/clipNN.json` (or `<demo>.unreal/`, or `--out DIR`) and prints
+a line to paste into Unreal's Output Log, with the console switched to **Cmd**:
+
+```
+py "C:/…/cs2-reel/tools/unreal/cs2reel_import.py" "C:/…/data/matches/<id>/unreal"
+```
+
+That makes `/Game/CS2Reel/<id>/clipNN` for each clip. Importing a clip again replaces its sequence.
+Each sequence holds:
+
+- **The camera:** a CineCamera in your eyes, or flying the clip's camera moves (fly-in, chase,
+  orbit, bullet cam, pull-out), as `highlights` lists them. A camera cut points at it, so Movie
+  Render Queue renders it as is. `--pov` (or `unreal.camera: "pov"`) keeps it in your eyes.
+- **Every player**, moving and turning as in the demo, crouching, and hidden while dead. They're
+  cylinders (blue CT, orange T) unless you set a character (below). You're marked with ★.
+- **Grenades in flight**, as small spheres.
+- **A marker on every kill** in the timeline (★ for yours), and a Play Rate track that slows the
+  bullet cam down like the reel does.
+
+The file also has every player's weapon changes, everyone's shots and the clip's tags, for anything
+you add yourself.
+
+**One-time setup:**
+
+1. Unreal Engine 5 with the **Python Editor Script Plugin** on (Edit > Plugins).
+2. A map importer for the CS2 map: [Source2Unreal](https://github.com/Keanoski/Source2Unreal)
+   (free, beta, Unreal 5.7), or Adenex's S2 Maps Tool (paid, Unreal Marketplace).
+3. Optionally a character: set `unreal.playerMesh` to a Skeletal Mesh, and `unreal.animations` to
+   one animation per movement state. The demo has no body animation, only where each player is and
+   how fast they move, so the export splits each player's time into `idle`, `walk`, `run`,
+   `crouch`, `crouchWalk` and `jump` stretches. The importer puts your animation on each one, sped
+   up or slowed to the player's speed. `speed` is how fast (game units per second) the animation was
+   made to move; running is about 250 and walking about 130. A missing state falls back to a close
+   one, for example crouch to idle. With the Third Person template's mannequin, the setting looks
+   something like this (check the asset paths in your project):
+
+   ```json
+   "unreal": {
+     "playerMesh": "/Game/Characters/Mannequins/Meshes/SKM_Manny",
+     "meshYawOffset": -90,
+     "animations": {
+       "idle": { "asset": "/Game/Characters/Mannequins/Anims/Unarmed/MM_Idle" },
+       "walk": { "asset": "/Game/Characters/Mannequins/Anims/Unarmed/Walk/MF_Unarmed_Walk_Fwd", "speed": 160 },
+       "run": { "asset": "/Game/Characters/Mannequins/Anims/Unarmed/Jog/MF_Unarmed_Jog_Fwd", "speed": 300 },
+       "jump": { "asset": "/Game/Characters/Mannequins/Anims/Unarmed/Jump/MM_Jump" }
+     }
+   }
+   ```
+
+**Lining up with the map.** Positions are converted to Unreal's space: game units × `unreal.scale`
+(2.54, since maps are built in inches) in centimeters, with Y mirrored (`unreal.mirrorY`), because
+Source's Y points left and Unreal's right. If your importer placed the map differently, the players
+float or stand mirrored. Fix it with `unreal.offset` (centimeters, `[x, y, z]`), `scale` or
+`mirrorY: false`, and export again. A quick check: open a clip, pause on a frame where you stand in
+a doorway, and see that your cylinder is in it.
+
+**Smooth renders.** The keys are the demo's 64 ticks a second, and Unreal blends between them. Keep
+the sequence at 60 fps (add `--fps=30`, say, after the folder in the `py` line for another rate), render with Movie Render Queue (not
+a screen recording), and use its temporal samples for motion blur.
+
+**Settings** (`unreal` in config.json): `camera` (`director` or `pov`), `fov` (106.26: CS2's 90
+on a 16:9 screen), `padSeconds` (0.5 s before and after each clip), `grenades`, `shots`,
+`contentPath`, `keyStep` (keep every Nth tick: 2 halves the import time), and the locomotion
+thresholds `idleSpeed`, `runSpeed`, `crouchAt` and `minSegmentSeconds`.
+
+**Not in the export:** aiming up and down (bodies only turn), weapon models, muzzle flashes, smoke
+clouds and fire. The demo has to still be on disk: like recording, the export reads it, so set
+`cleanup.deleteDemoAfterReel` to false for matches you want to bring into Unreal later.
+
 ## Disk space and cleanup
 
 A demo is 100–300 MB, and cs2-reel briefly holds two copies of each one. Here is what each file is

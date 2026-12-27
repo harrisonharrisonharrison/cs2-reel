@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DEFAULT_CAMERA } from './record/camera.js';
 import { DEFAULT_MUSIC } from './music.js';
+import { DEFAULT_UNREAL } from './unreal.js';
 
 const DEFAULTS = {
   steamId: '',
@@ -33,6 +34,8 @@ const DEFAULTS = {
   camera: DEFAULT_CAMERA,
   // A song under reels and frag movies, with a kill on the beat now and then (src/music.js)
   music: DEFAULT_MUSIC,
+  // The "unreal" export: each clip as a Level Sequence for Unreal Engine (src/unreal.js)
+  unreal: DEFAULT_UNREAL,
   autoRender: false,
   cleanup: {
     deleteStagedDemo: true, // the demo copy in game/csgo/cs2reel, as soon as recording ends
@@ -129,6 +132,7 @@ export function loadConfig(file = process.env.CS2_REEL_CONFIG || 'config.json') 
     cleanup: { ...DEFAULTS.cleanup, ...fromFile.cleanup },
     camera: mergeCamera(fromFile.camera),
     music: { ...DEFAULT_MUSIC, ...fromFile.music },
+    unreal: { ...DEFAULT_UNREAL, ...fromFile.unreal, animations: { ...DEFAULT_UNREAL.animations, ...fromFile.unreal?.animations } },
     highlights: {
       ...DEFAULTS.highlights,
       ...fromFile.highlights,
