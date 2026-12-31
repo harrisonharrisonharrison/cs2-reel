@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { recordMatch } from './recorder.js';
+import { outputsOf, recordMatch } from './recorder.js';
 import { buildReel } from './reel.js';
 import { cleanupAfterReel } from '../cleanup.js';
 import { rescorePlan } from '../highlights.js';
@@ -18,12 +18,11 @@ export function matchPaths(target, cfg) {
       recordingDir: path.join(matchDir, 'recording'),
       reelPath: path.join(matchDir, 'reel.mp4'),
       cinematicsDir: path.join(matchDir, 'cinematics'),
-      unrealDir: path.join(matchDir, 'unreal'),
     };
   }
   if (String(target).endsWith('.json') && fs.existsSync(target)) {
     const base = String(target).replace(/(\.clips)?\.json$/, '');
-    return { clipsPath: path.resolve(target), recordingDir: path.resolve(`${base}.recording`), reelPath: path.resolve(`${base}.reel.mp4`), cinematicsDir: path.resolve(`${base}.cinematics`), unrealDir: path.resolve(`${base}.unreal`) };
+    return { clipsPath: path.resolve(target), recordingDir: path.resolve(`${base}.recording`), reelPath: path.resolve(`${base}.reel.mp4`), cinematicsDir: path.resolve(`${base}.cinematics`) };
   }
   throw new Error(`"${target}" is neither a match id in ${path.join(cfg.dataDir, 'matches')} nor a clips.json file.`);
 }
@@ -98,6 +97,10 @@ export async function reelTarget(target, cfg, { log = console.log, onlyHighlight
   const manifest = path.join(recordingDir, 'recording.json');
   if (!fs.existsSync(manifest)) throw new Error(`No recording yet for ${target}: run "record ${target}" first.`);
   const recording = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+  if (recording.clips?.length && recording.clips.every((c) => !c.video)) {
+    throw new Error(`${target} was recorded as AGR2 only (record.output "${recording.output ?? 'agr2'}"), so there's no video for a reel. ` +
+      'Its .agr2 files are in ' + recordingDir + '. For a reel too, set record.output to "both" and record it again.');
+  }
   const out = onlyHighlights ? reelPath.replace(/\.mp4$/, '-best.mp4') : reelPath;
   const song = typeof music === 'object' ? music : resolveMusic(music, cfg, { log });
   const result = await buildReel(readPlan(clipsPath, cfg), recording, { recordingDir, cinematicsDir, out, reel: cfg.reel, effects: cfg.effects, highlights: cfg.highlights, music: song, log, onlyHighlights });
@@ -107,7 +110,12 @@ export async function reelTarget(target, cfg, { log = console.log, onlyHighlight
 
 export async function renderTarget(target, cfg, opts = {}) {
   // the song first: a missing song or a beat-detection problem shows before a long recording
-  const music = typeof opts.music === 'object' ? opts.music : resolveMusic(opts.music, cfg, { log: opts.log });
-  await recordTarget(target, cfg, { ...opts, music: undefined });
+  const video = outputsOf(cfg.record).video;
+  const music = !video || typeof opts.music === 'object' ? opts.music : resolveMusic(opts.music, cfg, { log: opts.log });
+  const recorded = await recordTarget(target, cfg, { ...opts, music: undefined });
+  if (!video) {
+    (opts.log ?? console.log)('record.output is "agr2": no video, so no reel (set it to "both" for AGR2 and a reel in one pass)');
+    return recorded;
+  }
   return reelTarget(target, cfg, { ...opts, music });
 }

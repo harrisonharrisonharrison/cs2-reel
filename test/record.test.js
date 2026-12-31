@@ -7,7 +7,8 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { loadConfig } from '../src/config.js';
 import { HlaeLink } from '../src/record/hlaeLink.js';
-import { formatDuration, quitGame, recordMatch } from '../src/record/recorder.js';
+import { agr2Commands, formatDuration, outputsOf, quitGame, readAgr2Header, recordMatch } from '../src/record/recorder.js';
+import { reelTarget, renderTarget } from '../src/record/render.js';
 import { buildReel, clipLabel } from '../src/record/reel.js';
 import { hlaeArgs, waitForCs2Exit } from '../src/record/launcher.js';
 import { FakeCs2 } from './helpers/fakeCs2.js';
@@ -41,7 +42,7 @@ test('records every clip on its ticks, then builds the reel', { timeout: 120_000
 
   const cfg = loadConfig(path.join(tmp, 'none.json'));
   cfg.dataDir = path.join(tmp, 'data');
-  cfg.record = { ...cfg.record, cs2Path, port: 0, launchTimeoutSeconds: 20 };
+  cfg.record = { ...cfg.record, cs2Path, port: 0, launchTimeoutSeconds: 20, output: 'video' };
   cfg.reel = { ...cfg.reel, width: 640, height: 360, fps: 30, preset: 'ultrafast' };
 
   const game = new FakeCs2({ csgoDir: path.join(cs2Path, 'game', 'csgo'), players: [{ index: 3, steamId: '1' }, { index: 7, steamId: ME }] });
@@ -127,7 +128,7 @@ test('recording only some clips counts them from 1', { timeout: 60_000 }, async 
   fs.writeFileSync(demo, 'not really a demo');
   const cfg = loadConfig(path.join(tmp, 'none.json'));
   cfg.dataDir = path.join(tmp, 'data');
-  cfg.record = { ...cfg.record, cs2Path, port: 0, launchTimeoutSeconds: 20 };
+  cfg.record = { ...cfg.record, cs2Path, port: 0, launchTimeoutSeconds: 20, output: 'video' };
   const game = new FakeCs2({ csgoDir: path.join(cs2Path, 'game', 'csgo'), players: [{ index: 7, steamId: ME }] });
   const link = await new HlaeLink({ port: 0 }).listen();
   const p = plan(demo);
@@ -153,7 +154,7 @@ test('camera moves: the agent flies the shots and hands over to first person at 
   fs.writeFileSync(demo, 'not really a demo');
   const cfg = loadConfig(path.join(tmp, 'none.json'));
   cfg.dataDir = path.join(tmp, 'data');
-  cfg.record = { ...cfg.record, cs2Path, port: 0, launchTimeoutSeconds: 20 };
+  cfg.record = { ...cfg.record, cs2Path, port: 0, launchTimeoutSeconds: 20, output: 'video' };
   const game = new FakeCs2({ csgoDir: path.join(cs2Path, 'game', 'csgo'), players: [{ index: 7, steamId: ME }] });
   const link = await new HlaeLink({ port: 0 }).listen();
   const p = plan(demo);
@@ -226,7 +227,7 @@ test('several matches in a row: the game quits after each and starts fresh for t
   const cs2Path = path.join(tmp, 'cs2');
   const cfg = loadConfig(path.join(tmp, 'none.json'));
   cfg.dataDir = path.join(tmp, 'data');
-  cfg.record = { ...cfg.record, cs2Path, port: 0, launchTimeoutSeconds: 20 };
+  cfg.record = { ...cfg.record, cs2Path, port: 0, launchTimeoutSeconds: 20, output: 'video' };
   const game = new FakeCs2({ csgoDir: path.join(cs2Path, 'game', 'csgo'), players: [{ index: 7, steamId: ME }] });
   const link = await new HlaeLink({ port: 0 }).listen();
   const match = (id) => {
@@ -280,4 +281,110 @@ test('durations read like 1m15s', () => {
   assert.equal(formatDuration(9.4), '9s');
   assert.equal(formatDuration(75), '1m15s');
   assert.equal(formatDuration(3725), '1h02m05s');
+});
+
+// ---------- AGR2 (record.output) ----------
+
+async function agr2Run({ output, agr2 = true, extra = {} } = {}) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cs2reel-agr2-'));
+  const cs2Path = path.join(tmp, 'cs2');
+  const cfg = loadConfig(path.join(tmp, 'none.json'));
+  cfg.dataDir = path.join(tmp, 'data');
+  cfg.record = { ...cfg.record, cs2Path, port: 0, launchTimeoutSeconds: 20, ...(output ? { output } : {}), ...extra };
+  const matchDir = path.join(cfg.dataDir, 'matches', '123');
+  fs.mkdirSync(matchDir, { recursive: true });
+  const demo = path.join(matchDir, 'match.dem');
+  fs.writeFileSync(demo, 'not really a demo');
+  const p = plan(demo);
+  fs.writeFileSync(path.join(matchDir, 'clips.json'), JSON.stringify({ ...p, demo: 'match.dem' }));
+  const game = new FakeCs2({ csgoDir: path.join(cs2Path, 'game', 'csgo'), players: [{ index: 7, steamId: ME }], agr2 });
+  const link = await new HlaeLink({ port: 0 }).listen();
+  const lines = [];
+  const outDir = path.join(matchDir, 'recording');
+  const done = () => {
+    game.stop();
+    return link.close().then(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  };
+  const run = () => recordMatch(p, { cfg, outDir, link, launch: (o) => game.start(o), log: (l) => lines.push(l) });
+  return { tmp, cfg, p, game, link, lines, outDir, run, done };
+}
+
+test('AGR2 by default: each clip recorded on its ticks with mirv_agr2, at a locked frame rate', { timeout: 60_000 }, async () => {
+  const t = await agr2Run();
+  try {
+    assert.equal(t.cfg.record.output, 'agr2', 'the default');
+    const manifest = await t.run();
+    assert.equal(manifest.output, 'agr2');
+    assert.equal(manifest.fps, null);
+    assert.equal(manifest.agr2Fps, 60);
+    assert.deepEqual(manifest.clips.map((c) => c.agr2), ['clip_01.agr2', 'clip_02.agr2', 'clip_03.agr2']);
+    for (const [i, rec] of manifest.clips.entries()) {
+      const clip = t.p.clips[i];
+      assert.equal(rec.video, undefined, 'no video');
+      assert.ok(rec.startedAtTick >= clip.startTick && rec.startedAtTick < clip.startTick + 4, `start ${rec.startedAtTick}`);
+      assert.ok(rec.endedAtTick >= clip.endTick && rec.endedAtTick < clip.endTick + 4, `end ${rec.endedAtTick}`);
+      const header = readAgr2Header(path.join(t.outDir, rec.agr2));
+      assert.equal(header.version, 11);
+      assert.equal(header.frames, rec.agr2Frames);
+      assert.ok(Math.abs(header.frames - clip.durationSeconds * 60) <= 4, `${header.frames} frames for ${clip.durationSeconds}s`);
+      assert.equal(header.startTick, rec.startedAtTick);
+    }
+    const cmds = t.game.commands;
+    const firstStart = cmds.findIndex((c) => c.startsWith('mirv_agr2 start'));
+    assert.match(cmds[firstStart], /^mirv_agr2 start ".*\/recording\/clip_01\.agr2"$/, 'straight into the recording folder, forward slashes, quoted');
+    for (const c of ['mirv_agr2 fps 60', 'mirv_agr2 killfeed 1', 'mirv_agr2 players 1', 'mirv_agr2 weapons 1', 'mirv_agr2 projectiles 1', 'mirv_agr2 camera 1', 'mirv_agr2 viewmodels 1', 'host_framerate 60']) {
+      assert.ok(cmds.slice(0, firstStart).includes(c), c);
+    }
+    assert.ok(!cmds.some((c) => c.startsWith('mirv_streams')), 'no video stream set up');
+    const stop = cmds.indexOf('mirv_agr2 stop');
+    assert.equal(cmds[stop + 1], 'demo_pause', 'stopped before the pause, so no paused frames get in');
+    assert.equal(cmds.filter((c) => c === 'host_framerate 0').length, 1, 'frame rate unlocked at the end');
+    assert.equal(t.game.hostFramerate, 0);
+    assert.ok(!fs.existsSync(path.join(t.outDir, 'takes')));
+    assert.match(t.lines.find((l) => l.startsWith('recorded ')), /^recorded 3 clips/);
+
+    // the reel needs video: a clear message, and render records and stops there
+    await assert.rejects(reelTarget('123', t.cfg, { log: () => {} }), /recorded as AGR2 only[\s\S]*"both"/);
+    const lines = [];
+    const again = await renderTarget('123', t.cfg, { log: (l) => lines.push(l), music: 'none', link: t.link, launch: (o) => t.game.start(o) });
+    assert.equal(again.clips.length, 3);
+    assert.ok(lines.some((l) => /no video, so no reel/.test(l)));
+  } finally {
+    await t.done();
+  }
+});
+
+test('AGR2 and video in one pass with output "both"', { timeout: 90_000 }, async () => {
+  const t = await agr2Run({ output: 'both', extra: { agr2: { fps: 30, killfeed: 2, viewmodels: false } } });
+  try {
+    t.p.clips = [t.p.clips[0]];
+    const manifest = await t.run();
+    const [rec] = manifest.clips;
+    assert.ok(fs.existsSync(path.join(t.outDir, rec.agr2)) && fs.existsSync(path.join(t.outDir, rec.video)));
+    assert.equal(manifest.fps, t.cfg.record.fps);
+    assert.equal(manifest.agr2Fps, 30);
+    assert.ok(Math.abs(rec.agr2Frames - 6 * 30) <= 2, `${rec.agr2Frames}`);
+    const cmds = t.game.commands;
+    assert.ok(cmds.includes('mirv_agr2 killfeed 2') && cmds.includes('mirv_agr2 viewmodels 0') && cmds.includes('mirv_agr2 fps 30'));
+    assert.ok(!cmds.some((c) => c.startsWith('host_framerate')), 'mirv_streams already fixes the frame rate');
+    const start = cmds.findIndex((c) => c.startsWith('mirv_agr2 start'));
+    assert.equal(cmds[start + 1], 'mirv_streams record start', 'both start on the same tick');
+    assert.ok(t.lines.some((l) => l.includes('(AGR2 + video)')));
+  } finally {
+    await t.done();
+  }
+});
+
+test('regular HLAE (no mirv_agr2) is caught on the first clip, and settings are checked', { timeout: 60_000 }, async () => {
+  const t = await agr2Run({ agr2: false });
+  try {
+    t.p.clips = [t.p.clips[0]];
+    await assert.rejects(t.run(), /No AGR2 file appeared[\s\S]*AGR2 fork/);
+    assert.equal(t.game.quits, 1, 'and the game is still quit');
+  } finally {
+    await t.done();
+  }
+  assert.throws(() => outputsOf({ output: 'mp4' }), /"agr2", "video" or "both"/);
+  assert.throws(() => agr2Commands({ agr2: { killfeed: 3 } }), /killfeed/);
+  assert.deepEqual(outputsOf({}), { agr2: true, video: false });
 });

@@ -1,6 +1,7 @@
 // A stand-in for CS2 + HLAE: runs the real hlae/cs2reel-agent.js in a vm with a fake `mirv`
 // global. The demo advances while unpaused, console commands change its state, and
-// "mirv_streams record start/end" writes a take folder the way HLAE does (screen/video.mp4 + audio.wav).
+// "mirv_streams record start/end" writes a take folder the way HLAE does (screen/video.mp4 + audio.wav),
+// and "mirv_agr2 start/stop" an .agr2 file the way the AGR2 fork does (agr2: false is plain HLAE).
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -25,7 +26,11 @@ class EventSource {
 }
 
 export class FakeCs2 {
-  constructor({ players, ticksPerFrame = 4, maxTick = 100_000, csgoDir }) {
+  constructor({ players, ticksPerFrame = 4, maxTick = 100_000, csgoDir, agr2 = true }) {
+    this.agr2 = agr2;
+    this.agr2Fps = 60;
+    this.agr2Recording = null;
+    this.agr2Files = [];
     this.players = players; // [{index, steamId}]
     this.ticksPerFrame = ticksPerFrame;
     this.maxTick = maxTick;
@@ -89,12 +94,49 @@ export class FakeCs2 {
         // like the game, the new mode shows a couple of frames later
         this.pendingMode = { mode: Number(rest[0]), frames: 2 };
         break;
+      case 'mirv_agr2':
+        if (!this.agr2) break; // plain HLAE: unknown command
+        if (rest[0] === 'fps') this.agr2Fps = Number(rest[1]);
+        if (rest[0] === 'start') this.startAgr2(rest[1].replaceAll('"', ''));
+        if (rest[0] === 'stop') this.stopAgr2();
+        break;
+      case 'host_framerate':
+        this.hostFramerate = Number(rest[0]);
+        break;
       case 'mirv_streams':
         if (rest[0] === 'record' && rest[1] === 'name') this.recordName = rest[2].replaceAll('"', '');
         if (rest[0] === 'record' && rest[1] === 'start') this.startRecording();
         if (rest[0] === 'record' && rest[1] === 'end') this.endRecording();
         break;
     }
+  }
+
+  agr2Header(frames, startTick, endTick) {
+    const b = Buffer.alloc(32);
+    b.write('AGR2', 0, 'latin1');
+    b.writeUInt16LE(11, 4);
+    b.writeUInt32LE(32, 8);
+    b.writeFloatLE(frames ? this.agr2Fps : 0, 12);
+    b.writeUInt32LE(frames, 16);
+    b.writeInt32LE(startTick, 20);
+    b.writeInt32LE(endTick, 24);
+    b.writeFloatLE(64, 28);
+    return b;
+  }
+
+  startAgr2(file) {
+    this.stopAgr2();
+    fs.writeFileSync(file, this.agr2Header(0, this.tick, -1)); // like fopen in Start(): fails if the folder is missing
+    this.agr2Recording = { file, startTick: this.tick };
+  }
+
+  stopAgr2() {
+    if (!this.agr2Recording) return;
+    const { file, startTick } = this.agr2Recording;
+    const frames = Math.round(((this.tick - startTick) / 64) * this.agr2Fps);
+    fs.writeFileSync(file, Buffer.concat([this.agr2Header(frames, startTick, this.tick), Buffer.alloc(frames * 28)]));
+    this.agr2Files.push({ file, startTick, endTick: this.tick, frames });
+    this.agr2Recording = null;
   }
 
   startRecording() {

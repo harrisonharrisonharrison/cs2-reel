@@ -2,7 +2,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DEFAULT_CAMERA } from './record/camera.js';
 import { DEFAULT_MUSIC } from './music.js';
-import { DEFAULT_UNREAL } from './unreal.js';
 
 const DEFAULTS = {
   steamId: '',
@@ -34,8 +33,6 @@ const DEFAULTS = {
   camera: DEFAULT_CAMERA,
   // A song under reels and frag movies, with a kill on the beat now and then (src/music.js)
   music: DEFAULT_MUSIC,
-  // The "unreal" export: each clip as a Level Sequence for Unreal Engine (src/unreal.js)
-  unreal: DEFAULT_UNREAL,
   autoRender: false,
   cleanup: {
     deleteStagedDemo: true, // the demo copy in game/csgo/cs2reel, as soon as recording ends
@@ -44,7 +41,24 @@ const DEFAULTS = {
     keepHighlightClips: true, // …except the highlight clips, the frag movie's footage
   }, // record and build the reel as soon as poll/watch finds a match
   record: {
+    // HLAE.exe of the AGR2 fork (github.com/adenexvfx/advancedfx-agr2), which adds mirv_agr2
     hlaePath: 'C:\\Program Files (x86)\\HLAE\\HLAE.exe',
+    // what each clip is recorded as: 'agr2' (animation for Unreal's AGR2 importer: players, bones,
+    // weapons, grenades, the camera and the kill feed), 'video' (mp4 + wav, for reel and fragmovie)
+    // or 'both' in one pass
+    output: 'agr2',
+    agr2: {
+      fps: 60, // animation samples per second (mirv_agr2 fps)
+      // agr2 only: the game steps exactly 1/fps per frame (host_framerate), so samples are evenly
+      // spaced instead of following the real frame rate; playback goes as fast as the PC renders
+      lockFrameRate: true,
+      killfeed: 1, // 0 off, 1 kills by the player you watch, 2 every kill
+      players: true,
+      weapons: true,
+      projectiles: true, // grenades
+      camera: true, // the rendered camera, camera moves included
+      viewmodels: true, // first-person arms and weapon
+    },
     cs2Path: 'C:\\Program Files (x86)\\Steam\\steamapps\\common\\Counter-Strike Global Offensive',
     port: 31337,
     width: 1920,
@@ -126,13 +140,12 @@ export function loadConfig(file = process.env.CS2_REEL_CONFIG || 'config.json') 
     ...fromFile,
     bot: { ...DEFAULTS.bot, ...fromFile.bot },
     clip: { ...DEFAULTS.clip, ...fromFile.clip },
-    record: { ...DEFAULTS.record, ...fromFile.record },
+    record: { ...DEFAULTS.record, ...fromFile.record, agr2: { ...DEFAULTS.record.agr2, ...fromFile.record?.agr2 } },
     reel: { ...DEFAULTS.reel, ...fromFile.reel },
     effects: { ...DEFAULTS.effects, ...fromFile.effects },
     cleanup: { ...DEFAULTS.cleanup, ...fromFile.cleanup },
     camera: mergeCamera(fromFile.camera),
     music: { ...DEFAULT_MUSIC, ...fromFile.music },
-    unreal: { ...DEFAULT_UNREAL, ...fromFile.unreal, animations: { ...DEFAULT_UNREAL.animations, ...fromFile.unreal?.animations } },
     highlights: {
       ...DEFAULTS.highlights,
       ...fromFile.highlights,

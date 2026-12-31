@@ -18,7 +18,6 @@ import { cameraTag, checkCameraChoices, planCameras } from './record/camera.js';
 import { HlaeLink } from './record/hlaeLink.js';
 import { hlaeArgs, writeAgent } from './record/launcher.js';
 import { applyCleanup, formatBytes, parseAge, planCleanup } from './cleanup.js';
-import { exportMatch, importCommand } from './unreal.js';
 import readline from 'node:readline/promises';
 
 const HELP = `cs2-reel: fetch your CS2 demos and work out which moments to clip
@@ -32,9 +31,12 @@ const HELP = `cs2-reel: fetch your CS2 demos and work out which moments to clip
   watch   [--interval SEC]    run poll repeatedly
 
   record  <match id | x.clips.json> [more…]   play each demo in CS2 via HLAE and record its clips
-          (Windows); the game is quit after each match and started fresh for the next
+          (Windows) as AGR2 for Unreal (record.output "agr2", needs the AGR2 fork of HLAE),
+          video ("video") or both ("both"); the game is quit after each match and started
+          fresh for the next
   reel    <match id | x.clips.json>   join the recorded clips into reel.mp4 (needs ffmpeg)
-  render  <match id | x.clips.json> [more…]   record, then reel, match by match
+  render  <match id | x.clips.json> [more…]   record, then reel, match by match (the reel needs
+          record.output "video" or "both")
           --best: only the highlight clips (reel-best.mp4 for reel and render)
           --music NAME: a song under the reel, with kills on the beat now and then; NAME is a
           file, or a file name (or its start) in the music folder; "none" for no music
@@ -57,10 +59,6 @@ const HELP = `cs2-reel: fetch your CS2 demos and work out which moments to clip
   beats [song | folder] [--force]     find the beats of a song, or every song in the music
                                       folder (needs Python with librosa); cached per song
   hlae-command                        print the HLAE command line, to start CS2 yourself
-  unreal <match id | x.clips.json | demo.dem> [more…] [--best] [--clip 3,7] [--pov] [--out DIR]
-          each clip as data for Unreal Engine: every player's path and state, your eyes (with
-          the camera moves), grenades and kills, read from the demo (no game needed). Prints
-          the line to paste in Unreal's Output Log to turn them into Level Sequences
 
   cleanup [match ids…] [--older-than 30d] [--clips | --all] [--dry-run] [--yes]
           default: delete demos of matches that have a reel, plus leftovers from failed
@@ -144,8 +142,6 @@ async function main() {
       undo: { type: 'boolean' },
       preview: { type: 'string' },
       at: { type: 'string' },
-      clip: { type: 'string' },
-      pov: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
   });
@@ -322,44 +318,6 @@ async function main() {
       console.log(`freed ${formatBytes(freed)}`);
       for (const f of failed) console.error(`could not delete ${f.path} (in use?)`);
       if (failed.length) process.exitCode = 1;
-      return;
-    }
-
-    case 'unreal': {
-      need(arg, 'unreal <match id | clips.json | demo.dem> [more…]');
-      const only = values.clip ? values.clip.split(',').map((n) => Number(n.trim().replace(/^#/, ''))) : null;
-      if (only?.some((n) => !Number.isInteger(n))) throw new Error('--clip takes clip numbers, e.g. --clip 3,7');
-      const ucfg = values.pov ? { ...cfg, unreal: { ...cfg.unreal, camera: 'pov' } } : cfg;
-      const dirs = [];
-      const targets = [arg, ...moreArgs];
-      for (const target of targets) {
-        if (targets.length > 1) console.log(`\n=== ${target} ===`);
-        try {
-          let plan;
-          let outDir;
-          if (target.endsWith('.dem')) {
-            const steamId = values.steamid ?? cfg.steamId;
-            if (!steamId) throw new Error('Pass --steamid or set steamId in config.json.');
-            plan = analyseDemo(target, steamId, cfg.clip, cfg.highlights);
-            outDir = path.resolve(target.replace(/\.dem$/i, '.unreal'));
-          } else {
-            const paths = matchPaths(target, cfg);
-            plan = readPlan(paths.clipsPath, cfg);
-            checkCameraChoices(plan);
-            outDir = paths.unrealDir;
-          }
-          if (values.out) outDir = targets.length > 1 ? path.join(path.resolve(values.out), path.basename(String(target), '.dem')) : path.resolve(values.out);
-          exportMatch(plan, ucfg, { outDir, match: path.basename(String(target)).replace(/(\.clips)?\.(json|dem)$/i, ''), onlyHighlights: values.best, only });
-          dirs.push(outDir);
-        } catch (err) {
-          console.error(`error (${target}): ${err.message}`);
-          process.exitCode = 1;
-        }
-      }
-      if (dirs.length) {
-        console.log('\nIn Unreal (Output Log, console set to Cmd), with your map open:');
-        for (const d of dirs) console.log(`  ${importCommand(d)}`);
-      }
       return;
     }
 

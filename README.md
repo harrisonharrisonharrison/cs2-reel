@@ -98,14 +98,41 @@ it, and `reel`, `render` and `fragmovie` leave it out. `highlights` still lists 
 **Missing files.** `reel` also leaves out any clip whose video file is gone (say, deleted by hand),
 and says which. A clip whose `.wav` is gone goes in without game sound.
 
-## Recording the reel (Windows)
+## Recording (Windows)
 
-Recording plays the demo in CS2 and captures it with [HLAE](https://www.advancedfx.org/), which
-records frame by frame at a fixed frame rate, so clips come out smooth whatever your PC can manage
-and start and stop on the exact demo tick.
+Recording plays the demo in CS2 through HLAE and records every clip, starting and stopping on the
+exact demo tick. `record.output` says what each clip becomes:
 
-You need:
+| `record.output` | Each clip | For |
+|---|---|---|
+| `"agr2"` (default) | `clip_NN.agr2` | Unreal: an importer for CS2 recordings turns it into a Level Sequence |
+| `"video"` | `clip_NN.mp4` + `clip_NN.wav` | `reel`, `fragmovie`, music sync |
+| `"both"` | all three, in one pass | both |
+
+**AGR2** is the animation of the whole scene, recorded by the
+[AGR2 fork of HLAE](https://github.com/adenexvfx/advancedfx-agr2) (`mirv_agr2`, docs on
+[Adenex Tools](https://adenexvfx.github.io/adenex-tools/hlae-agr2/)). That covers every player's
+skeleton, their weapons and skins, grenades in flight, your first-person arms, the camera as it
+was rendered, and the kill feed. cs2-reel's camera moves (fly-in, bullet cam…) are part of the
+rendered camera, so they come along. The importer's AutoPOV, KillFeed and Time Remap/BPM tools
+work from there. Point `record.hlaePath` at the fork's `HLAE.exe`: plain HLAE has no `mirv_agr2`,
+and cs2-reel stops on the first clip with a message saying so.
+
+With AGR2 only, nothing is filmed, so no FFmpeg is needed. The game is set to step exactly
+`1/record.agr2.fps` a frame (`host_framerate`, `record.agr2.lockFrameRate`), so the samples are
+evenly spaced whatever your frame rate, and playback runs as fast as your PC renders. It's set back
+to 0 when the match is done. The `record.agr2` settings map to the fork's commands:
+
+- `fps` (60): `mirv_agr2 fps`, animation samples a second.
+- `killfeed` (1): `mirv_agr2 killfeed`. 0 is off, 1 the kills of the player you watch, 2 every kill.
+- `players`, `weapons`, `projectiles`, `camera`, `viewmodels` (all on): what gets recorded.
+
+`reel` and `fragmovie` need video, so with `"agr2"` `render` records and stops there, and `reel`
+says how to get video. Set `"both"` for an AGR2 and a reel from one recording.
+
+For video you need:
 - **HLAE**, a recent release (2.190 or newer), from https://github.com/advancedfx/advancedfx/releases
+  (the AGR2 fork records video too)
 - **FFmpeg**, twice over: HLAE looks for it at `<HLAE folder>\ffmpeg\bin\ffmpeg.exe` (unpack an
   FFmpeg Windows build there, e.g. from https://www.gyan.dev/ffmpeg/builds/). The reel step also
   needs `ffmpeg` and `ffprobe` on your PATH, or set `reel.ffmpegPath` / `reel.ffprobePath`.
@@ -113,7 +140,7 @@ You need:
 
 ```bash
 node src/cli.js render <match id>             # record, then build data/matches/<id>/reel.mp4
-node src/cli.js record <match id>             # only record: data/matches/<id>/recording/clip_NN.mp4
+node src/cli.js record <match id>             # only record: data/matches/<id>/recording/clip_NN.agr2 (or .mp4)
 node src/cli.js reel <match id>               # only (re)build the reel from the recording
 node src/cli.js render match.clips.json       # a demo you parsed yourself
 node src/cli.js render <id> <id> <id>         # several matches, one after the other
@@ -125,10 +152,12 @@ What happens:
    `record.port` (31337), and launches CS2 through HLAE with `-insecure` and its in-game agent
    script (`hlae/cs2reel-agent.js`, loaded with `mirv_script_load`).
 2. The agent connects back and takes orders: it runs console commands, reports the demo tick,
-   keeps the camera on you (`spec_player`), and fires `mirv_streams record start` / `end`
-   on the exact clip ticks.
+   keeps the camera on you (`spec_player`), and fires `mirv_agr2 start "…/clip_NN.agr2"` / `stop`
+   (and/or `mirv_streams record start` / `end`) on the exact clip ticks.
 3. For each clip the demo seeks to `prerollSeconds` before it (or just plays on, if the next
-   clip is close), records, pauses. Each HLAE take is copied out as `clip_NN.mp4` + `clip_NN.wav`.
+   clip is close), records, pauses. AGR2 files are written straight into `recording/`; each HLAE
+   video take is copied out as `clip_NN.mp4` + `clip_NN.wav`. `recording.json` lists them, with
+   each AGR2's frame count.
 4. `reel` normalises every clip to one size and frame rate, adds a title card and a short label
    (`Round 7 · 3K · HS`) and fades, and joins it all into `reel.mp4`.
 5. CS2 is quit once the match is recorded (`record.quitAfterMatch`), even if recording failed, so
@@ -571,88 +600,6 @@ Settings, under `music`:
   around drops (they still count as the best beats to land on).
 - `dropFlash: false` turns off the drop flash; `beatFlash` sets how strong the beat flash is (0 to 1;
   0.3–0.4 reads as a flicker, 0 turns it off).
-
-## Unreal Engine
-
-`unreal` turns a match's clips into Level Sequences for Unreal Engine 5, for a better-looking
-render of the same moments. Everything comes from the demo, so it doesn't need CS2, HLAE or
-Source 2 Filmmaker, and it runs on any computer:
-
-```bash
-node src/cli.js unreal <match id>                 # every clip
-node src/cli.js unreal <match id> --best          # only the highlights
-node src/cli.js unreal <match id> --clip 3,7      # these clips
-node src/cli.js unreal demo.dem --steamid <id>    # a demo you have
-```
-
-It writes `data/matches/<id>/unreal/clipNN.json` (or `<demo>.unreal/`, or `--out DIR`) and prints
-a line to paste into Unreal's Output Log, with the console switched to **Cmd**:
-
-```
-py "C:/…/cs2-reel/tools/unreal/cs2reel_import.py" "C:/…/data/matches/<id>/unreal"
-```
-
-That makes `/Game/CS2Reel/<id>/clipNN` for each clip. Importing a clip again replaces its sequence.
-Each sequence holds:
-
-- **The camera:** a CineCamera in your eyes, or flying the clip's camera moves (fly-in, chase,
-  orbit, bullet cam, pull-out), as `highlights` lists them. A camera cut points at it, so Movie
-  Render Queue renders it as is. `--pov` (or `unreal.camera: "pov"`) keeps it in your eyes.
-- **Every player**, moving and turning as in the demo, crouching, and hidden while dead. They're
-  cylinders (blue CT, orange T) unless you set a character (below). You're marked with ★.
-- **Grenades in flight**, as small spheres.
-- **A marker on every kill** in the timeline (★ for yours), and a Play Rate track that slows the
-  bullet cam down like the reel does.
-
-The file also has every player's weapon changes, everyone's shots and the clip's tags, for anything
-you add yourself.
-
-**One-time setup:**
-
-1. Unreal Engine 5 with the **Python Editor Script Plugin** on (Edit > Plugins).
-2. A map importer for the CS2 map: [Source2Unreal](https://github.com/Keanoski/Source2Unreal)
-   (free, beta, Unreal 5.7), or Adenex's S2 Maps Tool (paid, Unreal Marketplace).
-3. Optionally a character: set `unreal.playerMesh` to a Skeletal Mesh, and `unreal.animations` to
-   one animation per movement state. The demo has no body animation, only where each player is and
-   how fast they move, so the export splits each player's time into `idle`, `walk`, `run`,
-   `crouch`, `crouchWalk` and `jump` stretches. The importer puts your animation on each one, sped
-   up or slowed to the player's speed. `speed` is how fast (game units per second) the animation was
-   made to move; running is about 250 and walking about 130. A missing state falls back to a close
-   one, for example crouch to idle. With the Third Person template's mannequin, the setting looks
-   something like this (check the asset paths in your project):
-
-   ```json
-   "unreal": {
-     "playerMesh": "/Game/Characters/Mannequins/Meshes/SKM_Manny",
-     "meshYawOffset": -90,
-     "animations": {
-       "idle": { "asset": "/Game/Characters/Mannequins/Anims/Unarmed/MM_Idle" },
-       "walk": { "asset": "/Game/Characters/Mannequins/Anims/Unarmed/Walk/MF_Unarmed_Walk_Fwd", "speed": 160 },
-       "run": { "asset": "/Game/Characters/Mannequins/Anims/Unarmed/Jog/MF_Unarmed_Jog_Fwd", "speed": 300 },
-       "jump": { "asset": "/Game/Characters/Mannequins/Anims/Unarmed/Jump/MM_Jump" }
-     }
-   }
-   ```
-
-**Lining up with the map.** Positions are converted to Unreal's space: game units × `unreal.scale`
-(2.54, since maps are built in inches) in centimeters, with Y mirrored (`unreal.mirrorY`), because
-Source's Y points left and Unreal's right. If your importer placed the map differently, the players
-float or stand mirrored. Fix it with `unreal.offset` (centimeters, `[x, y, z]`), `scale` or
-`mirrorY: false`, and export again. A quick check: open a clip, pause on a frame where you stand in
-a doorway, and see that your cylinder is in it.
-
-**Smooth renders.** The keys are the demo's 64 ticks a second, and Unreal blends between them. Keep
-the sequence at 60 fps (add `--fps=30`, say, after the folder in the `py` line for another rate), render with Movie Render Queue (not
-a screen recording), and use its temporal samples for motion blur.
-
-**Settings** (`unreal` in config.json): `camera` (`director` or `pov`), `fov` (106.26: CS2's 90
-on a 16:9 screen), `padSeconds` (0.5 s before and after each clip), `grenades`, `shots`,
-`contentPath`, `keyStep` (keep every Nth tick: 2 halves the import time), and the locomotion
-thresholds `idleSpeed`, `runSpeed`, `crouchAt` and `minSegmentSeconds`.
-
-**Not in the export:** aiming up and down (bodies only turn), weapon models, muzzle flashes, smoke
-clouds and fire. The demo has to still be on disk: like recording, the export reads it, so set
-`cleanup.deleteDemoAfterReel` to false for matches you want to bring into Unreal later.
 
 ## Disk space and cleanup
 

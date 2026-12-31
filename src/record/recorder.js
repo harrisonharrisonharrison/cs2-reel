@@ -1,5 +1,7 @@
-// Plays a match's demo in CS2 (through HLAE) and records every clip in clips.json,
-// starting and stopping on the exact demo ticks.
+// Plays a match's demo in CS2 (through HLAE) and records every clip in clips.json, starting and
+// stopping on the exact demo ticks. Each clip is recorded as AGR2 (record.output "agr2": the
+// animation of the players, their weapons, grenades, the camera and the kill feed, for an Unreal
+// importer; needs the AGR2 fork of HLAE), as video (mp4 + wav, for the reel), or both at once.
 import fs from 'node:fs';
 import path from 'node:path';
 import { HlaeLink } from './hlaeLink.js';
@@ -81,20 +83,112 @@ async function waitUntil(link, test, { timeoutMs, what, intervalMs = 250 }) {
   }
 }
 
-export function setupCommands(record, takesDir) {
-  if (record.ffmpegArgs.includes('"')) throw new Error('record.ffmpegArgs must not contain double quotes.');
-  const options = `${record.ffmpegArgs} {QUOTE}{AFX_OUTPUT_FILE}{QUOTE}`;
+export const OUTPUTS = ['agr2', 'video', 'both'];
+
+/** What record.output asks for: {agr2, video}. */
+export function outputsOf(record) {
+  const o = record.output ?? 'agr2';
+  if (!OUTPUTS.includes(o)) throw new Error(`record.output is "${o}": use "agr2", "video" or "both".`);
+  return { agr2: o !== 'video', video: o !== 'agr2' };
+}
+
+/** The AGR2 recorder's settings (mirv_agr2 in the AGR2 fork of HLAE). */
+export function agr2Commands(record) {
+  const a = record.agr2 ?? {};
+  const on = (v) => (v === false ? 0 : 1);
+  const killfeed = a.killfeed ?? 1;
+  if (![0, 1, 2].includes(killfeed)) throw new Error('record.agr2.killfeed is 0 (off), 1 (kills by the player you watch) or 2 (every kill).');
   return [
-    `mirv_streams record name "${fwd(takesDir)}"`,
-    `mirv_streams settings add ffmpeg cs2reel "${options}"`,
-    `mirv_streams settings edit cs2reel options "${options}"`, // in case it already existed
-    'mirv_streams record screen settings cs2reel',
-    'mirv_streams record screen enabled 1',
-    `mirv_streams record fps ${record.fps}`,
-    'mirv_streams record startMovieWav 1',
-    'r_show_build_info 0', // the build/date text in the bottom-left corner
-    ...record.gameCommands,
+    `mirv_agr2 fps ${a.fps ?? 60}`,
+    `mirv_agr2 killfeed ${killfeed}`,
+    `mirv_agr2 players ${on(a.players)}`,
+    `mirv_agr2 weapons ${on(a.weapons)}`,
+    `mirv_agr2 projectiles ${on(a.projectiles)}`,
+    `mirv_agr2 camera ${on(a.camera)}`,
+    `mirv_agr2 viewmodels ${on(a.viewmodels)}`,
   ];
+}
+
+/**
+ * With AGR2 only, the game steps exactly one AGR2 frame per rendered frame, so every sample is
+ * 1/fps apart (with video, mirv_streams fixes the frame rate already).
+ */
+const lockedFrameRate = (record) => {
+  const out = outputsOf(record);
+  return out.agr2 && !out.video && record.agr2?.lockFrameRate !== false ? record.agr2?.fps ?? 60 : null;
+};
+
+export function setupCommands(record, takesDir) {
+  const out = outputsOf(record);
+  const cmds = [];
+  if (out.video) {
+    if (record.ffmpegArgs.includes('"')) throw new Error('record.ffmpegArgs must not contain double quotes.');
+    const options = `${record.ffmpegArgs} {QUOTE}{AFX_OUTPUT_FILE}{QUOTE}`;
+    cmds.push(
+      `mirv_streams record name "${fwd(takesDir)}"`,
+      `mirv_streams settings add ffmpeg cs2reel "${options}"`,
+      `mirv_streams settings edit cs2reel options "${options}"`, // in case it already existed
+      'mirv_streams record screen settings cs2reel',
+      'mirv_streams record screen enabled 1',
+      `mirv_streams record fps ${record.fps}`,
+      'mirv_streams record startMovieWav 1',
+    );
+  }
+  if (out.agr2) cmds.push(...agr2Commands(record));
+  const locked = lockedFrameRate(record);
+  if (locked) cmds.push(`host_framerate ${locked}`);
+  cmds.push('r_show_build_info 0', ...record.gameCommands); // build/date text in the bottom-left corner
+  return cmds;
+}
+
+/** The 32-byte header of an AGR2 file (see the fork's AfxHookSource2/Agr2Format.md), or null. */
+export function readAgr2Header(file) {
+  let fd;
+  try {
+    fd = fs.openSync(file, 'r');
+    const b = Buffer.alloc(32);
+    if (fs.readSync(fd, b, 0, 32, 0) < 32 || b.toString('latin1', 0, 4) !== 'AGR2') return null;
+    return {
+      version: b.readUInt16LE(4),
+      fps: +b.readFloatLE(12).toFixed(3),
+      frames: b.readUInt32LE(16),
+      startTick: b.readInt32LE(20),
+      endTick: b.readInt32LE(24),
+      tickRate: b.readFloatLE(28),
+    };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+/** The recorder writes the AGR2 header's frame count when it stops; waits for that and a steady size. */
+async function waitForAgr2(file, { timeoutMs = 60_000, stableMs = 1000, missingMs = 3000 } = {}) {
+  const began = Date.now();
+  const deadline = began + timeoutMs;
+  let lastSize = -1;
+  let stableSince = 0;
+  while (Date.now() < deadline) {
+    // the file opens when recording starts, so by the end of the clip it's there or never will be
+    if (!fs.existsSync(file) && Date.now() - began > missingMs) break;
+    if (fs.existsSync(file)) {
+      const size = fs.statSync(file).size;
+      const header = readAgr2Header(file);
+      if (header && header.endTick !== -1 && size === lastSize) {
+        if (Date.now() - stableSince >= stableMs) return header;
+      } else if (size !== lastSize) {
+        lastSize = size;
+        stableSince = Date.now();
+      }
+    }
+    await sleep(250);
+  }
+  if (!fs.existsSync(file)) {
+    throw new Error(`No AGR2 file appeared at ${file}. record.hlaePath has to be the HLAE.exe of the AGR2 fork ` +
+      '(github.com/adenexvfx/advancedfx-agr2): the regular HLAE has no mirv_agr2.');
+  }
+  throw new Error(`The AGR2 recording ${file} never finished (mirv_agr2 stop didn't complete it).`);
 }
 
 /**
@@ -112,8 +206,10 @@ export async function recordMatch(plan, { cfg, outDir, link, launch, stage = sta
   link ??= await new HlaeLink({ port: record.port }).listen();
   launch ??= (opts) => launchGame(record, opts);
 
+  const out = outputsOf(record);
   const takesDir = path.join(outDir, 'takes');
-  fs.mkdirSync(takesDir, { recursive: true });
+  fs.mkdirSync(out.video ? takesDir : outDir, { recursive: true });
+  if (out.agr2 && /"/.test(path.resolve(outDir))) throw new Error(`The recording folder ${outDir} has a double quote in its path, which the console can't take.`);
   const demoName = `cs2reel_${plan.matchId ?? path.basename(plan.demo, '.dem')}`;
   // Copies left behind by earlier runs that crashed (or that CS2 was still holding).
   if (cfg.cleanup?.deleteStagedDemo) await sweepStagedDemos(record.cs2Path, { keep: `${demoName}.dem`, log });
@@ -195,6 +291,7 @@ export async function recordMatch(plan, { cfg, outDir, link, launch, stage = sta
         });
       }
       await link.lock(plan.player.steamId);
+      const base = `clip_${String(clip.index).padStart(2, '0')}`;
       if (cam) {
         await link.request('camera', {
           program: {
@@ -212,30 +309,54 @@ export async function recordMatch(plan, { cfg, outDir, link, launch, stage = sta
         });
       }
 
-      const started = link.waitForEvent('recordStart', 600_000, `${label}: recording never started.`);
-      const ended = link.waitForEvent('recordEnd', 600_000 + clip.durationSeconds * 30_000, `${label}: recording never ended.`);
-      const startAt = link.at(recStart, ['mirv_streams record start'], 600_000);
-      const endAt = link.at(recEnd, ['mirv_streams record end', 'demo_pause'], 600_000 + clip.durationSeconds * 30_000);
+      // start and stop on the clip's ticks: the AGR2 recorder and/or the video stream
+      const startCmds = [];
+      const endCmds = [];
+      const agr2File = out.agr2 ? path.resolve(outDir, `${base}.agr2`) : null;
+      if (agr2File) {
+        fs.rmSync(agr2File, { force: true }); // from an earlier run
+        startCmds.push(`mirv_agr2 start "${fwd(agr2File)}"`);
+        endCmds.push('mirv_agr2 stop');
+      }
+      if (out.video) {
+        startCmds.push('mirv_streams record start');
+        endCmds.push('mirv_streams record end');
+      }
+      endCmds.push('demo_pause');
+      const endWait = 600_000 + clip.durationSeconds * 30_000;
+      const started = out.video ? link.waitForEvent('recordStart', 600_000, `${label}: recording never started.`) : null;
+      const ended = out.video ? link.waitForEvent('recordEnd', endWait, `${label}: recording never ended.`) : null;
+      const startAt = link.at(recStart, startCmds, 600_000);
+      const endAt = link.at(recEnd, endCmds, endWait);
       await link.exec('demo_resume');
-      log(`${label}: recording${cam ? ` (${cam.moves.join(', ')})` : ''}`);
+      const what = [cam && cam.moves.join(', '), out.agr2 && out.video && 'AGR2 + video'].filter(Boolean);
+      log(`${label}: recording${what.length ? ` (${what.join('; ')})` : ''}`);
 
       const startedAtTick = (await startAt).tick;
-      const { takeFolder } = await started;
+      const takeFolder = started ? (await started).takeFolder : null;
       const endedAtTick = (await endAt).tick;
-      await ended;
+      if (ended) await ended;
       if (cam) await link.request('camera', { program: null });
 
-      const video = await waitForFile(takeFolder, VIDEO_RE);
-      const audio = findFile(takeFolder, /^audio\.wav$/i);
-      const base = `clip_${String(clip.index).padStart(2, '0')}`;
-      const videoOut = path.join(outDir, `${base}${path.extname(video)}`);
-      fs.copyFileSync(video, videoOut);
-      let audioOut = null;
-      if (audio) {
-        audioOut = path.join(outDir, `${base}.wav`);
-        fs.copyFileSync(audio, audioOut);
+      const entry = { index: clip.index, startedAtTick, endedAtTick };
+      if (agr2File) {
+        const header = await waitForAgr2(agr2File);
+        entry.agr2 = path.basename(agr2File);
+        entry.agr2Frames = header.frames;
+        if (!header.frames) log(`${label}: the AGR2 recording has no frames`);
       }
-      const entry = { index: clip.index, video: path.basename(videoOut), audio: audioOut && path.basename(audioOut), startedAtTick, endedAtTick, takeFolder };
+      if (out.video) {
+        const video = await waitForFile(takeFolder, VIDEO_RE);
+        const audio = findFile(takeFolder, /^audio\.wav$/i);
+        const videoOut = path.join(outDir, `${base}${path.extname(video)}`);
+        fs.copyFileSync(video, videoOut);
+        let audioOut = null;
+        if (audio) {
+          audioOut = path.join(outDir, `${base}.wav`);
+          fs.copyFileSync(audio, audioOut);
+        }
+        Object.assign(entry, { video: path.basename(videoOut), audio: audioOut && path.basename(audioOut), takeFolder });
+      }
       if (cam) entry.camera = { moves: cam.moves, slow: cam.slow };
       entry.recordSeconds = +((Date.now() - clipStartedAt) / 1000).toFixed(1);
       results.push(entry);
@@ -250,7 +371,9 @@ export async function recordMatch(plan, { cfg, outDir, link, launch, stage = sta
     const manifest = {
       matchId: plan.matchId ?? null,
       recordedAt: new Date().toISOString(),
-      fps: record.fps,
+      output: record.output ?? 'agr2',
+      fps: out.video ? record.fps : null, // video frames a second
+      agr2Fps: out.agr2 ? record.agr2?.fps ?? 60 : null,
       recordSeconds, // wall time for the whole run: launch, loading, seeking and every clip
       footageSeconds: +totalFootage.toFixed(2),
       clips: results,
@@ -260,8 +383,10 @@ export async function recordMatch(plan, { cfg, outDir, link, launch, stage = sta
     return manifest;
   } finally {
     if (cameras.size && link.connected) await link.request('camera', { program: null }).catch(() => {});
+    if (link.connected && out.agr2) await link.exec('mirv_agr2 stop').catch(() => {}); // after an error mid-clip
+    if (link.connected && lockedFrameRate(record)) await link.exec('host_framerate 0').catch(() => {});
     await link.lock(null).catch(() => {});
-    if (!record.keepTakes) await removeWithRetry(takesDir, { attempts: 5 });
+    if (!record.keepTakes && out.video) await removeWithRetry(takesDir, { attempts: 5 });
     if (record.quitAfterMatch) await quitGame(link, record, { log, waitForExit });
     if (cfg.cleanup?.deleteStagedDemo) {
       // CS2 keeps the demo file open while it's loaded; leave the demo first.
