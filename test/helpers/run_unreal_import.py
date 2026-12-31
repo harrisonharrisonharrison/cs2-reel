@@ -48,7 +48,12 @@ def template(obj):
     return out
 
 
-seqs = cs2reel_import.main(sys.argv[1:])
+import warnings  # noqa: E402
+
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("default")
+    warnings.filterwarnings("ignore", message=r".*[Ss]pawnable.*", category=DeprecationWarning)
+    seqs = cs2reel_import.main(sys.argv[1:])
 print(json.dumps({
     "sequences": [{
         "path": s.path,
@@ -60,4 +65,5 @@ print(json.dumps({
     } for s in seqs],
     "opened": unreal.LevelSequenceEditorBlueprintLibrary.opened.path if unreal.LevelSequenceEditorBlueprintLibrary.opened else None,
     "logs": unreal.LOGS,
+    "levelActorsLeft": len(unreal.LEVEL),
 }))

@@ -26,8 +26,13 @@ import json
 import math
 import os
 import sys
+import warnings
 
 import unreal
+
+# the spawnable calls below are deprecated in newer versions (5.5+) but still work; the fallbacks
+# cover them being gone, so their warnings are just noise in the Output Log
+warnings.filterwarnings("ignore", message=r".*[Ss]pawnable.*", category=DeprecationWarning)
 
 TEAM_COLORS = {"CT": (0.1, 0.35, 1.0), "T": (1.0, 0.45, 0.05)}
 STATE_FALLBACKS = {
@@ -120,10 +125,50 @@ def binding_id(seq, binding):
     return bid
 
 
-def spawnable(seq, cls, label):
-    binding = seq.add_spawnable_from_class(cls)
+def spawnable(seq, cls, label, setup=None):
+    """A spawnable of cls, set up by setup(actor).
+
+    The actor is made in the open level first, set up there, and turned into a spawnable (what
+    Sequencer's "Convert to Spawnable" does), then removed from the level. Setting up the
+    spawnable's template directly doesn't work everywhere: in Unreal 5.9 a template made from a
+    class has no components yet."""
+    actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+    actor = actors.spawn_actor_from_class(cls, unreal.Vector(0.0, 0.0, 0.0), unreal.Rotator(0.0, 0.0, 0.0))
+    if actor is not None:
+        try:
+            if setup is not None:
+                setup(actor)
+            binding = seq.add_spawnable_from_instance(actor)
+        finally:
+            actors.destroy_actor(actor)
+    else:
+        binding = seq.add_spawnable_from_class(cls)
+        if setup is not None:
+            setup(binding.get_object_template())
     binding.set_display_name(label)
-    return binding, binding.get_object_template()
+    return binding
+
+
+def component(actor, prop, cls):
+    """An actor's component by its property, else by class (None if it has none)."""
+    found = None
+    try:
+        found = actor.get_editor_property(prop)
+    except Exception:
+        pass
+    if found is None and hasattr(actor, "get_component_by_class"):
+        found = actor.get_component_by_class(cls)
+    if found is None:
+        raise RuntimeError("%s has no %s" % (type(actor).__name__, cls.__name__))
+    return found
+
+
+def soft(what, fn):
+    """Runs a nice-to-have step; if this Unreal version disagrees, says so and carries on."""
+    try:
+        fn()
+    except Exception as err:
+        unreal.log_warning("cs2-reel: skipped %s (%s)" % (what, err))
 
 
 def set_alive(binding, changes, fps):
@@ -171,14 +216,24 @@ def team_material(folder, team):
 
 def add_camera(seq, data, fps):
     cam = data["camera"]
-    binding, actor = spawnable(seq, unreal.CineCameraActor, "Camera (%s)" % (", ".join(cam["moves"]) or "your eyes"))
-    comp = actor.get_cine_camera_component()
-    filmback = comp.get_editor_property("filmback")
-    width = filmback.get_editor_property("sensor_width")
-    comp.set_editor_property("current_focal_length", (width / 2.0) / math.tan(math.radians(cam["fov"]) / 2.0))
-    focus = comp.get_editor_property("focus_settings")
-    focus.set_editor_property("focus_method", unreal.CameraFocusMethod.DISABLE)  # game footage is sharp all over
-    comp.set_editor_property("focus_settings", focus)
+
+    def setup(actor):
+        comp = actor.get_cine_camera_component() if hasattr(actor, "get_cine_camera_component") else None
+        comp = comp or component(actor, "camera_component", unreal.CineCameraComponent)
+
+        def lens():
+            width = comp.get_editor_property("filmback").get_editor_property("sensor_width")
+            comp.set_editor_property("current_focal_length", (width / 2.0) / math.tan(math.radians(cam["fov"]) / 2.0))
+
+        def focus():
+            fs = comp.get_editor_property("focus_settings")
+            fs.set_editor_property("focus_method", unreal.CameraFocusMethod.DISABLE)  # game footage is sharp all over
+            comp.set_editor_property("focus_settings", fs)
+
+        soft("the camera's field of view", lens)
+        soft("turning off the camera's focus", focus)
+
+    binding = spawnable(seq, unreal.CineCameraActor, "Camera (%s)" % (", ".join(cam["moves"]) or "your eyes"), setup)
 
     section = unbounded(add_track(binding, unreal.MovieScene3DTransformTrack).add_section())
     ch = transform_channels(section)
@@ -200,21 +255,24 @@ def add_player(seq, data, player, fps, folder):
     scale = data["coordinates"]["scale"]
 
     if mesh is not None:
-        binding, actor = spawnable(seq, unreal.SkeletalMeshActor, label)
-        comp = actor.get_editor_property("skeletal_mesh_component")
-        if hasattr(comp, "set_skeletal_mesh_asset"):
-            comp.set_skeletal_mesh_asset(mesh)
-        else:
-            comp.set_skeletal_mesh(mesh)
+        def setup(actor):
+            comp = component(actor, "skeletal_mesh_component", unreal.SkeletalMeshComponent)
+            if hasattr(comp, "set_skeletal_mesh_asset"):
+                comp.set_skeletal_mesh_asset(mesh)
+            else:
+                comp.set_skeletal_mesh(mesh)
+
+        binding = spawnable(seq, unreal.SkeletalMeshActor, label, setup)
         yaw_offset = float(imp.get("meshYawOffset", -90))
     else:
-        binding, actor = spawnable(seq, unreal.StaticMeshActor, label)
-        comp = actor.get_editor_property("static_mesh_component")
-        comp.set_mobility(unreal.ComponentMobility.MOVABLE)
-        comp.set_static_mesh(unreal.load_asset("/Engine/BasicShapes/Cylinder"))
         mat = team_material(folder, player["team"])
-        if mat is not None:
-            comp.set_material(0, mat)
+
+        def setup(actor):
+            comp = shape(actor, "/Engine/BasicShapes/Cylinder")
+            if mat is not None:
+                soft("the team color", lambda: comp.set_material(0, mat))
+
+        binding = spawnable(seq, unreal.StaticMeshActor, label, setup)
         yaw_offset = 0.0
 
     section = unbounded(add_track(binding, unreal.MovieScene3DTransformTrack).add_section())
@@ -265,11 +323,16 @@ def add_locomotion(binding, segments, animations):
         section.set_editor_property("params", params)
 
 
-def add_grenade(seq, grenade, fps, end):
-    binding, actor = spawnable(seq, unreal.StaticMeshActor, "%s (%s)" % (grenade["type"], grenade["thrower"] or "?"))
-    comp = actor.get_editor_property("static_mesh_component")
+def shape(actor, mesh):
+    comp = component(actor, "static_mesh_component", unreal.StaticMeshComponent)
     comp.set_mobility(unreal.ComponentMobility.MOVABLE)
-    comp.set_static_mesh(unreal.load_asset("/Engine/BasicShapes/Sphere"))
+    comp.set_static_mesh(unreal.load_asset(mesh))
+    return comp
+
+
+def add_grenade(seq, grenade, fps, end):
+    binding = spawnable(seq, unreal.StaticMeshActor, "%s (%s)" % (grenade["type"], grenade["thrower"] or "?"),
+                        lambda actor: shape(actor, "/Engine/BasicShapes/Sphere"))
     section = unbounded(add_track(binding, unreal.MovieScene3DTransformTrack).add_section())
     ch = transform_channels(section)
     for t, x, y, z in grenade["keys"]:
@@ -345,8 +408,8 @@ def import_clip(path, fps=60):
         for grenade in data["grenades"]:
             add_grenade(seq, grenade, fps, data["duration"])
             task.enter_progress_frame(1)
-        add_markers(seq, data)
-        add_slow_motion(seq, data, fps)
+        soft("the kill markers", lambda: add_markers(seq, data))
+        soft("the slow motion", lambda: add_slow_motion(seq, data, fps))
         task.enter_progress_frame(1)
 
     unreal.EditorAssetLibrary.save_loaded_asset(seq)

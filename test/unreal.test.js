@@ -142,7 +142,10 @@ test('the importer builds a sequence: camera and cut, players hidden while dead,
     fs.writeFileSync(path.join(tmp, 'notes.txt'), 'not a clip');
     const res = spawnSync(python, [path.join(ROOT, 'test/helpers/run_unreal_import.py'), tmp], { encoding: 'utf8' });
     assert.equal(res.status, 0, res.stderr);
-    const { sequences, opened, logs } = JSON.parse(res.stdout);
+    const { sequences, opened, logs, levelActorsLeft } = JSON.parse(res.stdout);
+    assert.equal(levelActorsLeft, 0, 'the actors made to set up spawnables are gone from the level');
+    assert.ok(!logs.some(([kind, msg]) => kind === 'warning' && /skipped/.test(msg)), JSON.stringify(logs));
+    assert.ok(!/DeprecationWarning/.test(res.stderr), res.stderr);
     assert.deepEqual(sequences.map((s) => s.path), ['/Game/CS2Reel/m1/clip03', '/Game/CS2Reel/m1/clip04']);
     assert.equal(opened, '/Game/CS2Reel/m1/clip04');
 

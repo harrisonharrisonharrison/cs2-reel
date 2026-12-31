@@ -2,10 +2,13 @@
 editor. It mirrors the calls the importer makes (and fails on any other), and records what was
 built in ASSETS, so a test can check the sequences."""
 
+import copy
 import enum
+import warnings
 
 ASSETS = {}
 LOGS = []
+LEVEL = []  # actors in the open level
 
 
 def log(msg):
@@ -62,6 +65,16 @@ class ComponentMobility(enum.Enum):
     STATIC = 0
     STATIONARY = 1
     MOVABLE = 2
+
+
+class Vector(object):
+    def __init__(self, x=0.0, y=0.0, z=0.0):
+        self.xyz = (x, y, z)
+
+
+class Rotator(object):
+    def __init__(self, roll=0.0, pitch=0.0, yaw=0.0):
+        self.rpy = (roll, pitch, yaw)
 
 
 class FrameNumber(object):
@@ -273,25 +286,58 @@ class SkeletalMeshComponent(_Component):
         self.mesh = mesh
 
 
-class CineCameraActor(_Props):
+class _Actor(_Props):
+    def get_component_by_class(self, cls):
+        for v in self._values.values():
+            if isinstance(v, cls):
+                return v
+        return None
+
+    def without_components(self):
+        """What Unreal 5.9 gives as the template of a spawnable made from a class."""
+        for k in self._values:
+            self._values[k] = None
+        return self
+
+
+class CineCameraActor(_Actor):
     def __init__(self):
         super(CineCameraActor, self).__init__()
-        self.camera = CineCameraComponent()
+        self._values["camera_component"] = CineCameraComponent()
 
     def get_cine_camera_component(self):
-        return self.camera
+        return self._values["camera_component"]
 
 
-class StaticMeshActor(_Props):
+class StaticMeshActor(_Actor):
     def __init__(self):
         super(StaticMeshActor, self).__init__()
         self._values["static_mesh_component"] = StaticMeshComponent()
 
 
-class SkeletalMeshActor(_Props):
+class SkeletalMeshActor(_Actor):
     def __init__(self):
         super(SkeletalMeshActor, self).__init__()
         self._values["skeletal_mesh_component"] = SkeletalMeshComponent()
+
+
+class EditorActorSubsystem(object):
+    def spawn_actor_from_class(self, cls, location, rotation):
+        assert isinstance(location, Vector) and isinstance(rotation, Rotator)
+        actor = cls()
+        LEVEL.append(actor)
+        return actor
+
+    def destroy_actor(self, actor):
+        LEVEL.remove(actor)
+        return True
+
+
+_SUBSYSTEMS = {EditorActorSubsystem: EditorActorSubsystem()}
+
+
+def get_editor_subsystem(cls):
+    return _SUBSYSTEMS[cls]
 
 
 class MovieSceneBindingProxy(object):
@@ -341,7 +387,15 @@ class LevelSequence(object):
         return FrameRate(24000, 1)
 
     def add_spawnable_from_class(self, cls):
-        b = MovieSceneBindingProxy(cls())
+        warnings.warn("LevelSequence: Function 'add_spawnable_from_class' on 'MovieSceneSequenceExtensions' is deprecated: AddSpawnableFromClass is deprecated.", DeprecationWarning)
+        b = MovieSceneBindingProxy(cls().without_components())
+        self.bindings.append(b)
+        return b
+
+    def add_spawnable_from_instance(self, actor):
+        warnings.warn("LevelSequence: Function 'add_spawnable_from_instance' is deprecated: AddSpawnableFromInstance is deprecated.", DeprecationWarning)
+        assert actor in LEVEL, "the actor must be in the level"
+        b = MovieSceneBindingProxy(copy.deepcopy(actor))
         self.bindings.append(b)
         return b
 
