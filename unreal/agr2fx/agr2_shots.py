@@ -136,6 +136,10 @@ def read(path, keep_bones=True):
 def sub(a, b): return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
 def add(a, b): return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
 def mul(a, s): return (a[0] * s, a[1] * s, a[2] * s)
+def dot(a, b):
+    return sum(x * y for x, y in zip(a, b))
+
+
 def length(a): return math.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2])
 
 
@@ -180,6 +184,50 @@ def barrel_length(model):
     return 20
 
 
+# ---------- who fired, and from which gun ----------
+
+INDEX_MASK = 0x3FFF  # an entity handle is a serial number on top of a 14-bit entity index
+SHOTGUNS = ('nova', 'xm1014', 'mag7', 'sawedoff')
+DEATH_GRACE = 0.05  # the killing bullet lands on the frame its victim is first marked dead
+
+
+def same_entity(a, b):
+    """
+    Handles of the same entity. bullet_impact writes junk in the top bits of its shooter handle
+    (0xa232816d for the player 0x32816d), so only the entity index can be compared.
+    """
+    if a in (0, 0xFFFFFFFF) or b in (0, 0xFFFFFFFF):
+        return False
+    return a == b or (a & INDEX_MASK) == (b & INDEX_MASK)
+
+
+def find_entity(tracks, handle):
+    """The track of a handle: an exact match if there is one, else the same entity index."""
+    return next((tr for tr in tracks if handle in (tr.handle, tr.id)), None) or \
+        next((tr for tr in tracks if same_entity(tr.handle, handle)), None)
+
+
+def gun_name(model):
+    """'weapons/models/ak47/weapon_rif_ak47.vmdl' and '.../v_rif_ak47.vmdl' -> 'rif_ak47'"""
+    name = model.replace('\\', '/').rsplit('/', 1)[-1].split('.')[0].lower()
+    for prefix in ('weapon_', 'v_'):
+        if name.startswith(prefix):
+            return name[len(prefix):]
+    return name
+
+
+def last_alive(tr, t):
+    """Index of the track's sample at t, or just before it if the player dies right then; None if dead or gone."""
+    i = frame_at(tr.times, t)
+    if abs(tr.times[i] - t) > 0.1:
+        return None
+    while i >= 0 and t - tr.times[i] <= DEATH_GRACE:
+        if tr.alive[i]:
+            return i
+        i -= 1
+    return None
+
+
 class Shot:
     """One bullet: who fired it, from where, and what it hit."""
 
@@ -190,15 +238,36 @@ class Shot:
         return dict(self.__dict__)
 
 
+def fired_shots(rec):
+    """The recording's impacts without backlogs: old shots the game delivers all at once, in one tick.
+
+    One bullet makes one impact, so several from one gun in a tick are a backlog, unless it's a shotgun."""
+    guns = {tr.handle & INDEX_MASK: gun_name(tr.model) for tr in rec.tracks.values() if tr.type == WEAPON}
+    counts = {}
+    for _, tick, weapon, _, _ in rec.impacts:
+        key = (tick, weapon & INDEX_MASK)
+        counts[key] = counts.get(key, 0) + 1
+    backlog = {tick for (tick, gun), n in counts.items()
+               if n > 2 and gun in guns and not any(w in guns[gun] for w in SHOTGUNS)}
+    return [i for i in rec.impacts if i[1] not in backlog]
+
+
 def analyze(rec):
     """The recording's shots: [Shot(t, tick, shooter, origin, muzzle, direction, impact, hit, victim, pov, headshot)]."""
     players = [tr for tr in rec.tracks.values() if tr.type == PLAYER and tr.times]
-    by_handle = {tr.handle: tr for tr in players}
-    items = [tr for tr in rec.tracks.values() if tr.type in (WEAPON, VIEWMODEL) and tr.times]
+    weapons = [tr for tr in rec.tracks.values() if tr.type == WEAPON and tr.times]
+    viewmodels = [tr for tr in rec.tracks.values() if tr.type == VIEWMODEL and tr.times]
     cam_times = [c[0] for c in rec.camera]
     shots = []
-    for t, tick, weapon_handle, shooter_handle, impact in rec.impacts:
-        shooter = by_handle.get(shooter_handle)
+    for t, tick, weapon_handle, shooter_handle, impact in fired_shots(rec):
+        weapon = find_entity(weapons, weapon_handle)
+        # the weapon's owner is the shooter; the event's own shooter handle can be a previous shooter's
+        shooter = None
+        if weapon:
+            i = frame_at(weapon.times, t)
+            if abs(weapon.times[i] - t) <= 0.1:
+                shooter = find_entity(players, weapon.owners[i])
+        shooter = shooter or find_entity(players, shooter_handle)
         cam = rec.camera[frame_at(cam_times, t)] if rec.camera else None
         eye = None
         pov = False
@@ -215,15 +284,17 @@ def analyze(rec):
         direction = norm(sub(impact, eye)) if eye else None
 
         # what it hit: a living player other than the shooter whose body holds the impact
-        victim, hit_bone = None, None
+        victim, hit_bone, nearest = None, None, None
         for pl in players:
             if pl is shooter:
                 continue
-            i = frame_at(pl.times, t)
-            if abs(pl.times[i] - t) > 0.1 or not pl.alive[i]:
+            i = last_alive(pl, t)
+            if i is None:
                 continue
             best = None
             for bi, bp in (pl.bones[i].items() if pl.bones else ()):
+                if 'target' in pl.bone_names.get(bi, '').lower():
+                    continue  # eye_target is where they look, which can be far outside the body
                 d = length(sub(bp, impact))
                 if d < BONE_RADIUS and (best is None or d < best[0]):
                     best = (d, bi)
@@ -231,38 +302,39 @@ def analyze(rec):
             inside = math.hypot(impact[0] - root[0], impact[1] - root[1]) < BODY_RADIUS and \
                 root[2] - 4 < impact[2] < root[2] + BODY_HEIGHT
             if best or inside:
-                victim = pl
-                hit_bone = pl.bone_names.get(best[1], '') if best else ''
-                break
+                d = best[0] if best else BODY_RADIUS
+                if nearest is None or d < nearest:
+                    victim, nearest = pl, d
+                    hit_bone = pl.bone_names.get(best[1], '') if best else ''
 
-        # muzzle: a bone called muzzle on the shooter's weapon, else in front of the gun or the camera
+        # the gun on screen: the first-person one when watching through the shooter's eyes
+        gun = weapon
+        if shooter and pov and weapon:
+            gun = next((tr for tr in viewmodels if gun_name(tr.model) == gun_name(weapon.model)
+                        and _owned_at(tr, shooter.handle, t)), weapon)
+
+        # muzzle: a bone called muzzle on that gun, else in front of the camera or the gun. (The mesh's
+        # muzzle socket is better still: agr2_weapon_fx.py uses it when the gun is in the sequence.)
         muzzle = None
-        if shooter:
-            owned = [tr for tr in items if _owned_at(tr, shooter.handle, t)]
-            if pov:
-                owned.sort(key=lambda tr: not tr.viewmodel)  # the first-person gun is the one on screen
-            else:
-                owned = [tr for tr in owned if not tr.viewmodel]
-            for tr in owned:
-                i = frame_at(tr.times, t)
-                mb = _bone(tr, 'muzzle') or _bone(tr, 'barrel')
-                if mb is not None and tr.bones and mb in tr.bones[i]:
-                    muzzle = tr.bones[i][mb]
-                    break
-            if muzzle is None and pov and cam:
-                fwd, right, up = angle_vectors(*cam[2])
-                muzzle = add(cam[1], add(mul(fwd, 26), add(mul(right, 5), mul(up, -4))))
-            if muzzle is None and owned and direction:
-                tr = owned[0]
-                i = frame_at(tr.times, t)
-                muzzle = add(tr.roots[i], mul(direction, barrel_length(tr.model)))
-            if muzzle is None and eye and direction:
-                muzzle = add(add(eye, (0, 0, -8)), mul(direction, 24))
+        if gun:
+            i = frame_at(gun.times, t)
+            mb = _bone(gun, 'muzzle') or _bone(gun, 'barrel')
+            if mb is not None and gun.bones and mb in gun.bones[i]:
+                muzzle = gun.bones[i][mb]
+        if muzzle is None and pov and cam:
+            fwd, right, up = angle_vectors(*cam[2])
+            muzzle = add(cam[1], add(mul(fwd, 26), add(mul(right, 5), mul(up, -4))))
+        if muzzle is None and gun and direction:
+            muzzle = add(gun.roots[frame_at(gun.times, t)], mul(direction, barrel_length(gun.model)))
+        if muzzle is None and eye and direction:
+            muzzle = add(add(eye, (0, 0, -8)), mul(direction, 24))
         shots.append(Shot(
-            t=t, tick=tick, shooter=shooter.player_name if shooter else None, shooter_handle=shooter_handle,
+            t=t, tick=tick, shooter=shooter.player_name if shooter else None,
+            shooter_handle=shooter.handle if shooter else 0, gun_index=gun.handle & INDEX_MASK if gun else None,
+            silenced=bool(gun and ('silencer' in gun.model or 'mp5' in gun.model)), camera=cam[1] if cam else None,
             origin=eye, muzzle=muzzle, direction=direction, impact=impact, hit='player' if victim else 'world',
             victim=victim.player_name if victim else None, hit_bone=hit_bone, pov=pov,
-            headshot=bool(hit_bone and 'head' in hit_bone.lower()),
+            headshot=bool(hit_bone and any(w in hit_bone.lower() for w in ('head', 'eye', 'jaw'))),
         ))
     return shots
 
@@ -276,7 +348,7 @@ def _bone(tr, word):
 
 def _owned_at(tr, owner, t):
     i = frame_at(tr.times, t)
-    return abs(tr.times[i] - t) <= 0.1 and tr.owners[i] == owner and tr.alive[i]
+    return abs(tr.times[i] - t) <= 0.1 and same_entity(tr.owners[i], owner) and tr.alive[i]
 
 
 def main(argv):

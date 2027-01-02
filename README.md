@@ -234,9 +234,9 @@ called "AGR2 Weapon FX":
 - **Blood.** When a bullet hits a player, a splatter decal goes on the wall behind them, or on the
   floor under them if there's no wall within about 110 units. It lands a moment after the hit and
   is bigger for headshots. You can add a Niagara blood burst at the hit point too.
-- **Muzzle flashes.** A short, warm point light at the muzzle for every shot. In first person it's
-  in front of the camera; otherwise it's at the end of the shooter's gun. You can add a Niagara
-  flash too.
+- **Muzzle flashes.** A flash and a short, warm point light for every shot, at the gun's muzzle
+  socket, or an estimate of it if that gun isn't in the sequence. You can use a Niagara flash instead.
+- **Tracers.** A glowing streak from the muzzle to the impact, except for silenced guns.
 
 With the clip's sequence open in Sequencer, run this in the Output Log (Python):
 
@@ -253,7 +253,10 @@ Options:
 - `--bullet-hole-material`, `--blood-material`: your own decal materials. Without them, plain ones
   are made in `/Game/AGR2WeaponFX`.
 - `--pov-only`: flashes only for the player you're watching.
-- `--no-muzzle-light`: Niagara flashes only, no lights.
+- `--no-muzzle-light`, `--no-muzzle-sprite`, `--no-tracers`: leave out the lights, flashes or tracers.
+- `--tracer-every`: 3 gives every third bullet of each gun a tracer (default 1, all of them).
+- `--hole-size`, `--blood-size`, `--flash-size`, `--light-brightness`, `--tracer-size`: multipliers to
+  tune the look (default 1).
 - `--muzzle`: muzzle flashes even when the sequence has the importer's WeaponSystem. Without it,
   they're left to the WeaponSystem.
 - `--scale`: the importer's Models Scale. By default it's read from the imported camera, or 2.3 (the

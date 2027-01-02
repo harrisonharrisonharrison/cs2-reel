@@ -116,7 +116,23 @@ def main():
     assert abs(light.start - (2.0 + head.t - 0.005)) < 1e-9 and light.end - light.start < 0.05
     assert flash.asset == '/Game/NS_Flash' and close(flash.location, space.pos(head.muzzle))
     assert abs(hole.location[0] - 1200) < 1e-6 and hole.end == 2.5
-    assert 1.6 * 0.85 * 2 <= hole.radius <= 1.6 * 1.2 * 2
+    assert 2.8 * 0.85 * 2 <= hole.radius <= 2.8 * 1.2 * 2
+
+    # the shot grazes a door frame's corner: the blood goes on the wall beside it
+    def corner(start, end):
+        hit = trace(start, end)
+        return (hit[0], (-0.3, 0.954, 0.0)) if hit and abs(end[1] - start[1]) < 1e-6 else hit
+    splat = FX.plan([head], space, {'muzzle': False}, trace=corner, duration=0.5)[0]
+    assert splat.kind == 'blood' and close(splat.direction, (1, 0, 0)) and abs(splat.location[0] - 680) < 1e-6
+
+    # a backlog (many bullets from one gun in one tick) is left out; a shotgun's pellets aren't
+    gun = next(tr for tr in rec.tracks.values() if tr.type == A.WEAPON)
+    t, tick, _, shooter, at = rec.impacts[0]
+    real = list(rec.impacts)
+    rec.impacts = real + [(t, tick + 7, gun.handle, shooter, at)] * 8
+    assert A.fired_shots(rec) == real
+    gun.model = 'weapons/models/nova/weapon_shot_nova.vmdl'
+    assert len(A.fired_shots(rec)) == len(real) + 8
 
     # no map in the level: holes stay at the recorded impact facing along the shot, blood can't be placed
     bare = FX.plan([head, wall], space, {'pov_only': True}, duration=0.5)
