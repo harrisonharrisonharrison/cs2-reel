@@ -219,6 +219,50 @@ and sound together (`0` turns it off).
 always adds it), which keeps it off VAC-secured servers. Close this CS2 before you go back to
 matchmaking and start the game normally from Steam.
 
+## Weapon effects in Unreal (bullet holes, blood, muzzle flashes)
+
+The AGR2 importer brings in the players, weapons and camera, but not what the shots leave behind.
+`unreal/agr2fx/agr2_weapon_fx.py` adds that to an imported clip's Level Sequence, in a folder
+called "AGR2 Weapon FX":
+
+- **Bullet holes.** A decal wherever a bullet hit the map, snapped to the surface with a line trace.
+  They stay until the end of the clip.
+- **Blood.** When a bullet hits a player, a splatter decal goes on the wall behind them, or on the
+  floor under them if there's no wall within about 110 units. It lands a moment after the hit and
+  is bigger for headshots. You can add a Niagara blood burst at the hit point too.
+- **Muzzle flashes.** A short, warm point light at the muzzle for every shot. In first person it's
+  in front of the camera; otherwise it's at the end of the shooter's gun. You can add a Niagara
+  flash too.
+
+With the clip's sequence open in Sequencer, run this in the Output Log (Python):
+
+```
+py "C:/path/to/cs2-reel/unreal/agr2fx/agr2_weapon_fx.py" --agr2 "C:/path/to/recording/clip_01.agr2"
+```
+
+Running it again replaces the folder. The map must be in the level, with collision, for decals to
+find its surfaces.
+
+Options:
+- `--muzzle-flash`, `--blood`, `--impact`: Niagara systems (asset paths like `/Game/FX/NS_Muzzle`)
+  for the flash, the blood burst and dust/sparks on the map.
+- `--bullet-hole-material`, `--blood-material`: your own decal materials. Without them, plain ones
+  are made in `/Game/AGR2WeaponFX`.
+- `--pov-only`: flashes only for the player you're watching.
+- `--no-muzzle-light`: Niagara flashes only, no lights.
+- `--scale`: UE units per CS2 unit. By default the scale and offset are fitted to the camera the
+  importer made, so they match your scene.
+- `--offset`: the sequence time of the recording's first frame. Defaults to the playback start.
+
+How shots are found: the AGR2 fork writes one `bullet_impact` per bullet. That's the first surface
+it hit, or the first player if it hit one; the file doesn't say which. So a shot counts as a player
+hit when its impact lies inside a living player's body at that moment. To see what a recording
+holds without Unreal:
+
+```bash
+python unreal/agr2fx/agr2_shots.py data/matches/<id>/recording/clip_01.agr2
+```
+
 ## Highlights and frag movies
 
 Every clip gets a score for how impressive it is, worked out from the demo. Clips at or above
