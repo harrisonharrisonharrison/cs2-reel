@@ -17,11 +17,21 @@ export class State {
     fs.renameSync(tmp, this.file);
   }
 
+  // The web page and the job it runs both write this file: pick up the other's changes first.
+  refresh() {
+    try {
+      this.data = JSON.parse(fs.readFileSync(this.file, 'utf8'));
+    } catch {
+      // not written yet
+    }
+  }
+
   get lastShareCode() {
     return this.data.lastShareCode;
   }
 
   set lastShareCode(code) {
+    this.refresh();
     this.data.lastShareCode = code;
     this.save();
   }
@@ -31,6 +41,7 @@ export class State {
   }
 
   updateMatch(matchId, patch) {
+    this.refresh();
     this.data.matches[matchId] = { ...this.data.matches[matchId], ...patch, updatedAt: new Date().toISOString() };
     this.save();
   }

@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { HlaeLink } from './hlaeLink.js';
 import { cs2Paths, launchGame, playdemoCommand, stageDemo, waitForCs2Exit, writeAgent } from './launcher.js';
+import { checkCancelled } from '../cancel.js';
 import { removeWithRetry, sweepStagedDemos } from '../cleanup.js';
 import { checkCameraChoices, planCameras } from './camera.js';
 
@@ -58,6 +59,7 @@ async function waitForFile(dir, re, { timeoutMs = 120_000, stableMs = 1500 } = {
   let lastSize = -1;
   let stableSince = 0;
   while (Date.now() < deadline) {
+    checkCancelled();
     const file = findFile(dir, re);
     if (file) {
       const size = fs.statSync(file).size;
@@ -192,13 +194,35 @@ async function waitForAgr2(file, { timeoutMs = 60_000, stableMs = 1000, missingM
 }
 
 /**
+ * Recordings from earlier runs that are still good, so recording one clip again (or only the
+ * highlights) keeps the rest. Ones that no longer hold their clip's kills (the match was parsed
+ * again with other clip settings) or whose file is gone are dropped.
+ */
+export function earlierClips(outDir, allClips) {
+  let old;
+  try {
+    old = JSON.parse(fs.readFileSync(path.join(outDir, 'recording.json'), 'utf8'));
+  } catch {
+    return [];
+  }
+  return (old.clips ?? [])
+    .filter((rec) => {
+      const clip = allClips.find((c) => c.index === rec.index);
+      if (!clip) return false;
+      if (!clip.kills.every((k) => k.tick >= rec.startedAtTick && k.tick <= (rec.endedAtTick ?? Infinity))) return false;
+      return [rec.video, rec.agr2].some((f) => f && fs.existsSync(path.join(outDir, f)));
+    })
+    .map((rec) => (rec.video && rec.fps == null && old.fps ? { ...rec, fps: old.fps } : rec));
+}
+
+/**
  * @param plan the parsed clips.json
  * @param opts.outDir where clip_NN.mp4 / clip_NN.wav and recording.json go
  * @param opts.link an HlaeLink (tests pass one in; otherwise one is created)
  * @param opts.launch starts the game (tests replace it)
  * @param opts.cameras Map of clip index → camera plan (tests pass one; otherwise planned from the demo)
  */
-export async function recordMatch(plan, { cfg, outDir, link, launch, stage = stageDemo, log = console.log, cameras, waitForExit = waitForCs2Exit }) {
+export async function recordMatch(plan, { cfg, outDir, link, launch, allClips = null, stage = stageDemo, log = console.log, cameras, waitForExit = waitForCs2Exit }) {
   const record = cfg.record;
   const tickRate = plan.tickRate ?? 64;
   const startedAt = Date.now();
@@ -238,6 +262,7 @@ export async function recordMatch(plan, { cfg, outDir, link, launch, stage = sta
       log('waiting for CS2 (launching it through HLAE)…');
       const agentPath = writeAgent(cfg.dataDir, link.port);
       const connected = link.waitForConnection(record.launchTimeoutSeconds * 1000);
+      connected.catch(() => {}); // (the launch may fail first)
       await launch({ agentPath, demoArg });
       await connected;
     }
@@ -269,6 +294,24 @@ export async function recordMatch(plan, { cfg, outDir, link, launch, stage = sta
     });
     const totalFootage = footage.reduce((a, b) => a + b, 0);
     log(`recording ${plan.clips.length} clips, ${formatDuration(totalFootage)} of game time`);
+    const earlier = allClips ? earlierClips(outDir, allClips) : [];
+    const place = (rec) => allClips.findIndex((c) => c.index === rec.index); // in the order they were played
+    const writeManifest = () => {
+      const kept = earlier.filter((e) => !results.some((r) => r.index === e.index));
+      const manifest = {
+        matchId: plan.matchId ?? null,
+        recordedAt: new Date().toISOString(),
+        output: record.output ?? 'agr2',
+        fps: out.video ? record.fps : null, // video frames a second
+        agr2Fps: out.agr2 ? record.agr2?.fps ?? 60 : null,
+        // wall time for the whole run: launch, loading, seeking and every clip
+        recordSeconds: +((Date.now() - startedAt) / 1000).toFixed(1),
+        footageSeconds: +totalFootage.toFixed(2),
+        clips: kept.length ? [...kept, ...results].sort((a, b) => place(a) - place(b)) : [...results],
+      };
+      fs.writeFileSync(path.join(outDir, 'recording.json'), JSON.stringify(manifest, null, 2));
+      return manifest;
+    };
     const clipsStartedAt = Date.now();
     let doneFootage = 0;
     for (const [n, clip] of plan.clips.entries()) {
@@ -328,6 +371,9 @@ export async function recordMatch(plan, { cfg, outDir, link, launch, stage = sta
       const ended = out.video ? link.waitForEvent('recordEnd', endWait, `${label}: recording never ended.`) : null;
       const startAt = link.at(recStart, startCmds, 600_000);
       const endAt = link.at(recEnd, endCmds, endWait);
+      // when the game goes (or the job is cancelled) all of these fail at once, but only one is being
+      // waited for: without this, the others would end the process before it cleans up
+      for (const wait of [started, ended, startAt, endAt]) wait?.catch(() => {});
       await link.exec('demo_resume');
       const what = [cam && cam.moves.join(', '), out.agr2 && out.video && 'AGR2 + video'].filter(Boolean);
       log(`${label}: recording${what.length ? ` (${what.join('; ')})` : ''}`);
@@ -357,9 +403,11 @@ export async function recordMatch(plan, { cfg, outDir, link, launch, stage = sta
         }
         Object.assign(entry, { video: path.basename(videoOut), audio: audioOut && path.basename(audioOut), takeFolder });
       }
+      if (out.video) entry.fps = record.fps;
       if (cam) entry.camera = { moves: cam.moves, slow: cam.slow };
       entry.recordSeconds = +((Date.now() - clipStartedAt) / 1000).toFixed(1);
       results.push(entry);
+      writeManifest(); // after every clip: one that fails later doesn't lose the ones done
 
       doneFootage += footage[n];
       const spent = (Date.now() - clipsStartedAt) / 1000;
@@ -367,21 +415,12 @@ export async function recordMatch(plan, { cfg, outDir, link, launch, stage = sta
       log(`${label}: done in ${formatDuration(entry.recordSeconds)} · ${formatDuration(spent)} so far${left ? ` · about ${formatDuration(left)} left` : ''}`);
     }
 
-    const recordSeconds = +((Date.now() - startedAt) / 1000).toFixed(1);
-    const manifest = {
-      matchId: plan.matchId ?? null,
-      recordedAt: new Date().toISOString(),
-      output: record.output ?? 'agr2',
-      fps: out.video ? record.fps : null, // video frames a second
-      agr2Fps: out.agr2 ? record.agr2?.fps ?? 60 : null,
-      recordSeconds, // wall time for the whole run: launch, loading, seeking and every clip
-      footageSeconds: +totalFootage.toFixed(2),
-      clips: results,
-    };
-    fs.writeFileSync(path.join(outDir, 'recording.json'), JSON.stringify(manifest, null, 2));
+    const manifest = writeManifest();
+    const { recordSeconds } = manifest;
     log(`recorded ${results.length} clips (${formatDuration(totalFootage)} of game time) in ${formatDuration(recordSeconds)} → ${outDir}`);
     return manifest;
   } finally {
+    link.cleaningUp = true;
     if (cameras.size && link.connected) await link.request('camera', { program: null }).catch(() => {});
     if (link.connected && out.agr2) await link.exec('mirv_agr2 stop').catch(() => {}); // after an error mid-clip
     if (link.connected && lockedFrameRate(record)) await link.exec('host_framerate 0').catch(() => {});
@@ -395,6 +434,7 @@ export async function recordMatch(plan, { cfg, outDir, link, launch, stage = sta
         log(`cleanup: CS2 is still holding ${stagedFile}; it will be deleted on the next run`);
       }
     }
+    link.cleaningUp = false;
     if (ownLink) await link.close();
   }
 }

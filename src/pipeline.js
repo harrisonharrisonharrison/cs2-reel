@@ -36,7 +36,7 @@ export async function processShareCode(shareCode, { cfg, state, gc, log = consol
     const result = analyseDemo(demoPath, cfg.steamId, cfg.clip, cfg.highlights);
     const out = { matchId, shareCode, matchTime: info.matchTime ?? null, ...result };
     const clipsPath = path.join(dir, 'clips.json');
-    keepCameraChoices(clipsPath, out.clips);
+    keepChoices(clipsPath, out.clips);
     fs.writeFileSync(clipsPath, JSON.stringify(out, null, 2));
 
     state.updateMatch(matchId, { status: 'parsed', map: result.map, summary: result.summary, clipsPath });
@@ -49,9 +49,29 @@ export async function processShareCode(shareCode, { cfg, state, gc, log = consol
 }
 
 /**
- * Camera moves chosen by hand in an existing clips.json ("camera" on a clip) survive parsing the
- * match again: they go to the new clip holding the same kills.
+ * What was chosen by hand in an existing clips.json survives parsing the match again: camera moves
+ * and "skip" go to the new clip holding the same kills, "important" to the same kill.
  */
+export function keepChoices(clipsPath, clips) {
+  let old;
+  try {
+    old = JSON.parse(fs.readFileSync(clipsPath, 'utf8'));
+  } catch {
+    return 0;
+  }
+  const id = (k) => `${k.tick}:${k.victimSteamId}`;
+  const killsOf = (list) => new Set(list.flatMap((c) => c.kills ?? []).map(id));
+  const important = new Set((old.clips ?? []).flatMap((c) => c.kills ?? []).filter((k) => k.important === true).map(id));
+  const skipped = killsOf((old.clips ?? []).filter((c) => c.skip === true));
+  let kept = keepCameraChoices(clipsPath, clips);
+  for (const clip of clips) {
+    for (const k of clip.kills) if (important.has(id(k))) (k.important = true), kept++;
+    // only when all its kills were skipped: a bigger clip may now hold one you wanted
+    if (clip.skip === undefined && clip.kills.length && clip.kills.every((k) => skipped.has(id(k)))) (clip.skip = true), kept++;
+  }
+  return kept;
+}
+
 export function keepCameraChoices(clipsPath, clips) {
   let old;
   try {

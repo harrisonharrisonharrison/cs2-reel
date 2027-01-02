@@ -109,7 +109,18 @@
     "maxTrimSeconds": 2.0,
     "dropsFirst": true,
     "dropFlash": true,
-    "beatFlash": 0.35
+    "beatFlash": 0.35,
+    "presetMinLeadSeconds": 0.5,
+    "presetMinTailSeconds": 0.3
+  },
+  "fragmovie": {
+    "top": null,
+    "order": "build",
+    "since": "",
+    "minScore": null,
+    "title": "",
+    "preset": "",
+    "fillGaps": false
   },
   "autoRender": false,
   "record": {

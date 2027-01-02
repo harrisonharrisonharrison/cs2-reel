@@ -11,6 +11,8 @@ export class HlaeLink extends EventEmitter {
     this.socket = null;
     this.nextId = 1;
     this.pending = new Map();
+    this.cancelled = false;
+    this.cleaningUp = false; // after a cancel, only the recorder's clean-up may still talk to the game
   }
 
   listen() {
@@ -59,6 +61,17 @@ export class HlaeLink extends EventEmitter {
     this.emit('connected');
   }
 
+  /** Stops waiting for the game: everything pending fails, and so does anything asked later. */
+  cancel() {
+    this.cancelled = true;
+    for (const w of this.pending.values()) {
+      clearTimeout(w.timer);
+      w.reject(new Error('cancelled'));
+    }
+    this.pending.clear();
+    this.emit('cancelled');
+  }
+
   get connected() {
     return this.socket !== null;
   }
@@ -69,28 +82,27 @@ export class HlaeLink extends EventEmitter {
   }
 
   waitForEvent(event, timeoutMs, message = `Timed out waiting for ${event} from the game.`) {
+    if (this.cancelled && !this.cleaningUp) return Promise.reject(new Error('cancelled'));
     return new Promise((resolve, reject) => {
-      const onEvent = (msg) => {
-        clearTimeout(timer);
-        this.off('disconnected', onGone);
-        resolve(msg);
-      };
-      const onGone = () => {
+      const done = (settle, value) => {
         clearTimeout(timer);
         this.off(event, onEvent);
-        reject(new Error('CS2 disconnected (did the game close or crash?)'));
-      };
-      const timer = setTimeout(() => {
-        this.off(event, onEvent);
         this.off('disconnected', onGone);
-        reject(new Error(message));
-      }, timeoutMs);
+        this.off('cancelled', onCancelled);
+        settle(value);
+      };
+      const onEvent = (msg) => done(resolve, msg);
+      const onGone = () => done(reject, new Error('CS2 disconnected (did the game close or crash?)'));
+      const onCancelled = () => done(reject, new Error('cancelled'));
+      const timer = setTimeout(() => done(reject, new Error(message)), timeoutMs);
       this.once(event, onEvent);
       if (event !== 'connected') this.once('disconnected', onGone);
+      this.once('cancelled', onCancelled);
     });
   }
 
   request(op, args = {}, timeoutMs = 15_000) {
+    if (this.cancelled && !this.cleaningUp) return Promise.reject(new Error('cancelled'));
     if (!this.connected) return Promise.reject(new Error('CS2 is not connected.'));
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
@@ -121,6 +133,7 @@ export class HlaeLink extends EventEmitter {
   }
 
   close() {
+    this.emit('cancelled'); // nothing will answer any more: a wait left over would keep the process running
     this.socket?.close();
     this.wss?.close();
     return new Promise((r) => (this.server ? this.server.close(() => r()) : r()));

@@ -12,6 +12,10 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { pieces } from './record/effects.js';
+import { phraseStarts } from './phrases.js';
+import { presetStore } from './presets.js';
+
+export { phraseStarts };
 
 export const BEATS_SCRIPT = fileURLToPath(new URL('../tools/beats.py', import.meta.url));
 export const BEATS_VERSION = 2;
@@ -36,6 +40,9 @@ export const DEFAULT_MUSIC = {
   dropsFirst: true, // start the song where its drops land on the best kills in reach
   dropFlash: true, // a strong white flash (0.7, fading) on a kill that lands on a drop
   beatFlash: 0.35, // strength of the short flash on a kill that lands on any other beat (0 = none)
+  // With a beat preset, clips are cut tighter to get kills onto the marks: down to this much
+  presetMinLeadSeconds: 0.5, // before a clip's first kill
+  presetMinTailSeconds: 0.3, // after its last kill
 };
 
 /** How strong the beat flash is: a number from 0 to 1 (true means the default, false none). */
@@ -54,7 +61,7 @@ export function beatFlashStrength(settings) {
 export function flashFilters(kind, at, fps, settings) {
   const box = (alpha, from, to) =>
     `drawbox=x=0:y=0:w=iw:h=ih:color=white@${+alpha.toFixed(3)}:t=fill:enable='between(t,${from.toFixed(4)},${to.toFixed(4)})'`;
-  if (kind === 'drop') {
+  if (kind === 'drop' || kind === 'important') {
     if (settings?.dropFlash === false) return [];
     return [box(0.7, at, at + 1.5 / fps), box(0.3, at + 1.5 / fps, at + 3.5 / fps)];
   }
@@ -88,19 +95,25 @@ export function beatsFile(song) {
   return song.replace(/\.[^.\\/]+$/, '') + '.beats.json';
 }
 
+/** The song's saved beats, or null when there are none or the song file has changed since. */
+export function cachedBeats(song) {
+  try {
+    const stat = fs.statSync(song);
+    const cached = JSON.parse(fs.readFileSync(beatsFile(song), 'utf8'));
+    const same = cached.version === BEATS_VERSION && cached.source?.size === stat.size && cached.source?.mtimeMs === Math.round(stat.mtimeMs);
+    return same ? cached : null;
+  } catch {
+    return null;
+  }
+}
+
 /** The song's beats, from the cache or by running tools/beats.py. */
 export function songBeats(song, { music, ffmpegPath = 'ffmpeg', log = console.log, force = false }) {
   const cache = beatsFile(song);
   const stat = fs.statSync(song);
   const source = { size: stat.size, mtimeMs: Math.round(stat.mtimeMs) };
-  if (!force && fs.existsSync(cache)) {
-    try {
-      const cached = JSON.parse(fs.readFileSync(cache, 'utf8'));
-      if (cached.version === BEATS_VERSION && cached.source?.size === source.size && cached.source?.mtimeMs === source.mtimeMs) return cached;
-    } catch {
-      // analyse again
-    }
-  }
+  const cached = force ? null : cachedBeats(song);
+  if (cached) return cached;
   log(`music: finding the beats in ${path.basename(song)}…`);
   const tmp = `${cache}.part`;
   const r = spawnSync(music.python, [BEATS_SCRIPT, song, '--out', tmp, '--ffmpeg', ffmpegPath], { encoding: 'utf8' });
@@ -127,6 +140,18 @@ export function resolveMusic(name, cfg, { log = console.log } = {}) {
   if (!wanted || wanted === 'none') return null;
   const song = findSong(wanted, music);
   return { song, beats: songBeats(song, { music, ffmpegPath: cfg.reel?.ffmpegPath, log }), settings: music };
+}
+
+/**
+ * The music for a video, with a beat preset if one is named: then the preset's song plays, and its
+ * marks decide where kills land (presetSync.js). swaps and fillGaps come from a saved frag movie.
+ */
+export function musicWithPreset(name, presetName, cfg, { log = console.log, swaps = {}, fillGaps = false } = {}) {
+  if (!presetName) return resolveMusic(name, cfg, { log });
+  const preset = presetStore(cfg).find(presetName);
+  if (!preset.marks.length) throw new Error(`The beat preset "${preset.name}" has no marks yet: mark some beats on the timeline.`);
+  const music = resolveMusic(preset.song, cfg, { log });
+  return { ...music, preset, swaps, fillGaps };
 }
 
 // ---------- timing inside a clip ----------
@@ -198,19 +223,6 @@ export function beatTargets(beats, { onlyStrongBeats = false } = {}) {
   mark(beats.lifts, 'lift');
   mark(beats.drops, 'drop');
   return [...kind].map(([ms, k]) => ({ time: ms / 1000, kind: k })).sort((a, b) => a.time - b.time);
-}
-
-/**
- * Phrase starts (song times): every `bars` bars, counted from `phase` (a song time; the downbeat
- * nearest it starts a phrase).
- */
-export function phraseStarts(beats, phase, bars = 4) {
-  const d = beats.downbeats ?? [];
-  if (!d.length || !(bars >= 1)) return [];
-  let i0 = 0;
-  for (let i = 1; i < d.length; i++) if (Math.abs(d[i] - phase) < Math.abs(d[i0] - phase)) i0 = i;
-  const step = Math.round(bars);
-  return d.filter((_, i) => (((i - i0) % step) + step) % step === 0);
 }
 
 /** The song's drops, strongest first in value, in song order. */

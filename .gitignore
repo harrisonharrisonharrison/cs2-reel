@@ -1,6 +1,7 @@
 node_modules/
 data/
 config.json
+config.json.*
 *.dem
 *.dem.bz2
 
