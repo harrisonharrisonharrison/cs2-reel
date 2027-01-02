@@ -16,9 +16,10 @@ they're placed at the recorded impact facing the shooter.
 
 Options (all optional):
   --sequence /Game/...         the Level Sequence (default: the one open in Sequencer)
-  --scale 2.3                  UE units per CS2 unit (default: fitted to the camera the AGR2
-                               importer made, so it matches your scene; falls back to 1)
-  --offset 0                   sequence seconds of the recording's first frame (default: playback start)
+  --scale 2.3                  the importer's Models Scale (default: read from the imported camera,
+                               else 2.3, the importer's default)
+  --offset 0                   sequence seconds of the recording's first frame (the importer starts
+                               the sequence at recording time 0)
   --muzzle-flash /Game/...     a Niagara system for the muzzle flash (points along +X)
   --blood /Game/...            a Niagara system for the blood burst (points along +X)
   --impact /Game/...           a Niagara system for bullet impacts on the map (points along the normal)
@@ -26,6 +27,8 @@ Options (all optional):
   --blood-material /Game/...         /Game/AGR2WeaponFX)
   --pov-only                   muzzle flashes for the POV player only
   --no-muzzle-light            Niagara flashes only, no lights
+  --muzzle                     muzzle flashes even when the importer's WeaponSystem is in the sequence
+                               (by default they're left to it)
 """
 import argparse
 import math
@@ -66,11 +69,14 @@ DEFAULTS = {
 
 # ---------- CS2 -> Unreal space ----------
 
-class Space:
-    """CS2 position -> Unreal: ue = scale * (sx*x, sy*y, sz*z) + offset (CS2 is right-handed, UE left-handed)."""
+IMPORTER_SCALE = 2.3  # AGR2ImportConfig.root_scale
 
-    def __init__(self, scale=1.0, signs=(1, -1, 1), offset=(0.0, 0.0, 0.0), fitted=False, error=None):
-        self.scale, self.signs, self.offset, self.fitted, self.error = scale, signs, offset, fitted, error
+
+class Space:
+    """CS2 position -> Unreal, as the AGR2 importer does it: (x, -y, z) * Models Scale (FAGR2Reader CS2ToUEPos)."""
+
+    def __init__(self, scale=IMPORTER_SCALE, signs=(1, -1, 1), offset=(0.0, 0.0, 0.0)):
+        self.scale, self.signs, self.offset = scale, signs, offset
 
     def pos(self, p):
         s = self.scale
@@ -84,48 +90,32 @@ class Space:
         return inches * self.scale
 
 
-def fit_space(raw, ue, min_spread=40.0):
-    """Fits Space to matching camera positions (raw CS2, UE) or returns None if they can't pin it down."""
-    n = len(raw)
-    if n < 3 or n != len(ue):
-        return None
-    mr = [sum(p[i] for p in raw) / n for i in range(3)]
-    mu = [sum(p[i] for p in ue) / n for i in range(3)]
-    spread = max(A.length(A.sub(p, mr)) for p in raw)
-    if spread < min_spread:
-        return None
-    best = None
-    for signs in [(a, b, c) for a in (1, -1) for b in (1, -1) for c in (1, -1)]:
-        r = [tuple(signs[i] * (p[i] - mr[i]) for i in range(3)) for p in raw]
-        u = [tuple(p[i] - mu[i] for i in range(3)) for p in ue]
-        rr = sum(x * x for p in r for x in p)
-        s = sum(a * b for p, q in zip(r, u) for a, b in zip(p, q)) / rr
-        if s <= 0:
-            continue
-        err = math.sqrt(sum((s * a - b) ** 2 for p, q in zip(r, u) for a, b in zip(p, q)) / n)
-        if best is None or err < best[0]:
-            best = (err, s, signs)
-    if best is None:
-        return None
-    err, s, signs = best
-    if err > 0.05 * s * spread:  # no consistent mapping: the keys don't belong to this recording
-        return None
-    offset = tuple(mu[i] - s * signs[i] * mr[i] for i in range(3))
-    return Space(s, signs, offset, fitted=True, error=err)
-
-
-def pair_by_time(raw_cam, ue_keys, tolerance=0.01):
-    """[(raw pos, ue pos)] for camera samples at the same recording time."""
-    if not raw_cam or not ue_keys:
-        return [], []
+def scale_from_camera(raw_cam, ue_keys):
+    """
+    The Models Scale the sequence was imported with: the imported camera's keys (t, (x, y, z) in UE)
+    against the recorded camera (CS2). None if they don't agree on one scale.
+    """
     times = [c[0] for c in raw_cam]
-    raw, ue = [], []
-    for t, pos in ue_keys:
+    num = den = 0.0
+    pairs = []
+    for t, ue in ue_keys:
+        if not times:
+            break
         i = A.frame_at(times, t)
-        if abs(times[i] - t) <= tolerance:
-            raw.append(raw_cam[i][1])
-            ue.append(pos)
-    return raw, ue
+        if abs(times[i] - t) > 0.01:
+            continue
+        raw = raw_cam[i][1]
+        r = (raw[0], -raw[1], raw[2])
+        num += sum(a * b for a, b in zip(r, ue))
+        den += sum(a * a for a in r)
+        pairs.append((r, ue))
+    if len(pairs) < 2 or den < 1e-6:
+        return None
+    s = num / den
+    if s <= 0:
+        return None
+    err = max(A.length(A.sub(A.mul(r, s), ue)) for r, ue in pairs)
+    return s if err <= 0.02 * s * max(1.0, max(A.length(r) for r, _ in pairs)) else None
 
 
 # ---------- what to place ----------
@@ -145,6 +135,9 @@ def plan(shots, space, opts, trace=None, duration=None, seed=0):
     trace(start, end) -> (point, normal) or None finds the map's surfaces (None: no map in the level).
     """
     o = {**DEFAULTS, **opts}
+    if o.get('muzzle') is False:
+        o['muzzle_light'] = False
+        o['muzzle_flash'] = None
     rnd = random.Random(seed)
     offset = o['offset'] or 0.0
     end_of_clip = None if duration is None else offset + duration
@@ -216,30 +209,33 @@ def _ue():
     return unreal
 
 
-def plugin_camera_keys(path):
-    """The rendered camera as the AGR2 importer converts it: [(t, (x, y, z))] in UE space, or []."""
-    import struct
+def imported_camera_keys(seq):
+    """[(t, (x, y, z))] from the Location keys of the imported CineCamera's transform track (UE space)."""
     unreal = _ue()
-    lib = getattr(unreal, 'AGR2ParserLibrary', None)
-    if lib is None or not lib.parse_agr2(path):
-        return []
-    listing = bytes(lib.get_camera_list())
-    entries = []
-    for start in (0, 4):  # with or without a leading count
-        body = listing[start:]
-        if len(body) % 12 == 0 and body and (start == 0 or struct.unpack_from('<I', listing)[0] == len(body) // 12):
-            entries = [struct.unpack_from('<3I', body, i) for i in range(0, len(body), 12)]
-            break
-    track_ids = [e[0] for e in sorted(entries, key=lambda e: (not e[1] & 1, -e[2]))] or [0]
-    for tid in track_ids:
-        blob = bytes(lib.get_camera_keys(tid))
-        if len(blob) < 4:
+    tick = seq.get_tick_resolution()
+    for binding in seq.get_bindings():
+        cls = binding.get_possessed_object_class()
+        if not cls or not unreal.MathLibrary.class_is_child_of(cls, unreal.CineCameraActor):
             continue
-        (count,) = struct.unpack_from('<I', blob)
-        if count and len(blob) >= 4 + count * 44:
-            keys = [struct.unpack_from('<4f', blob, 4 + i * 44) for i in range(count)]
-            return [(k[0], (k[1], k[2], k[3])) for k in keys]
+        for track in binding.find_tracks_by_exact_type(unreal.MovieScene3DTransformTrack):
+            for section in track.get_sections():
+                channels = section.get_all_channels()[:3]
+                keys = [list(ch.get_keys()) for ch in channels]
+                if not keys[0] or len(keys[0]) != len(keys[1]) or len(keys[0]) != len(keys[2]):
+                    continue
+                out = []
+                for kx, ky, kz in list(zip(*keys))[:400]:
+                    ft = kx.get_time(unreal.MovieSceneTimeUnit.TICK_RESOLUTION)
+                    t = (ft.frame_number.value + ft.sub_frame) * tick.denominator / tick.numerator
+                    out.append((t, (kx.get_value(), ky.get_value(), kz.get_value())))
+                if out:
+                    return out
     return []
+
+
+def has_weapon_system(seq):
+    """True if the importer's WeaponSystem (muzzle flashes, tracers) is in the sequence."""
+    return any(str(f.get_folder_name()) == 'WeaponSystem' for f in seq.get_root_folders_in_sequence())
 
 
 def make_decal_material(name, color, roughness, hardness, noisy):
@@ -385,11 +381,14 @@ class Builder:
 
 def editor_trace(unreal):
     world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
+    # the imported players and weapons stand at their rest pose in the editor: hit only the map
+    ignore = [a for a in unreal.get_editor_subsystem(unreal.EditorActorSubsystem).get_all_level_actors()
+              if isinstance(a, unreal.SkeletalMeshActor)]
 
     def trace(start, end):
         result = unreal.SystemLibrary.line_trace_single(
             world, unreal.Vector(*start), unreal.Vector(*end), unreal.TraceTypeQuery.TRACE_TYPE_QUERY1,
-            True, [], unreal.DrawDebugTrace.NONE, True)
+            True, ignore, unreal.DrawDebugTrace.NONE, True)
         hit = result[0] if isinstance(result, tuple) else result
         if hit is None or (isinstance(result, tuple) and len(result) > 1 and result[1] is False):
             return None
@@ -411,16 +410,18 @@ def run(agr2, sequence=None, **opts):
     shots = A.analyze(rec)
 
     if o['scale']:
-        space = Space(float(o['scale']))
-        how = f'--scale {o["scale"]}'
+        scale, how = float(o['scale']), f'--scale {o["scale"]}'
     else:
-        space = fit_space(*pair_by_time(rec.camera, plugin_camera_keys(agr2)))
-        how = f'fitted to the imported camera (scale {space.scale:.3f})' if space else None
-        if space is None:
-            space = Space(1.0)
-            how = 'scale 1 (could not fit to the imported camera; pass --scale to match your scene)'
+        scale = scale_from_camera(rec.camera, imported_camera_keys(seq))
+        how = f'scale {scale:.3f}, read from the imported camera' if scale else None
+        if not scale:
+            scale, how = IMPORTER_SCALE, f'scale {IMPORTER_SCALE} (the importer default; pass --scale if you changed Models Scale)'
+    space = Space(scale)
     if o['offset'] is None:
-        o['offset'] = seq.get_playback_start_seconds()
+        o['offset'] = 0.0
+    if not o.get('muzzle') and has_weapon_system(seq):
+        o['muzzle'] = False
+        unreal.log('AGR2 weapon FX: the WeaponSystem handles muzzle flashes here (--muzzle to add them anyway)')
 
     def load(key, fallback=None):
         if not o[key]:
@@ -477,12 +478,15 @@ def main(argv):
         p.add_argument(f'--{name}')
     p.add_argument('--pov-only', action='store_true')
     p.add_argument('--no-muzzle-light', dest='muzzle_light', action='store_false')
+    p.add_argument('--muzzle', action='store_true')
     a = vars(p.parse_args(argv))
     agr2, sequence = a.pop('agr2'), a.pop('sequence')
     if not a['pov_only']:
         a.pop('pov_only')
     if a['muzzle_light']:
         a.pop('muzzle_light')
+    if not a['muzzle']:
+        a.pop('muzzle')
     run(agr2, sequence, **a)
 
 

@@ -221,7 +221,11 @@ matchmaking and start the game normally from Steam.
 
 ## Weapon effects in Unreal (bullet holes, blood, muzzle flashes)
 
-The AGR2 importer brings in the players, weapons and camera, but not what the shots leave behind.
+The AGR2 importer brings in the players, weapons and camera. Its **Use Weapon System** option
+(off by default) adds muzzle flashes, tracers and impacts through Adenex's WeaponSystem Blueprint,
+if that asset is in your project. If it isn't, the import log says
+`[WeaponSystem] Asset not available at …, skipping`. Either way, nothing leaves lasting bullet holes
+or blood.
 `unreal/agr2fx/agr2_weapon_fx.py` adds that to an imported clip's Level Sequence, in a folder
 called "AGR2 Weapon FX":
 
@@ -250,9 +254,12 @@ Options:
   are made in `/Game/AGR2WeaponFX`.
 - `--pov-only`: flashes only for the player you're watching.
 - `--no-muzzle-light`: Niagara flashes only, no lights.
-- `--scale`: UE units per CS2 unit. By default the scale and offset are fitted to the camera the
-  importer made, so they match your scene.
-- `--offset`: the sequence time of the recording's first frame. Defaults to the playback start.
+- `--muzzle`: muzzle flashes even when the sequence has the importer's WeaponSystem. Without it,
+  they're left to the WeaponSystem.
+- `--scale`: the importer's Models Scale. By default it's read from the imported camera, or 2.3 (the
+  importer's default). Positions are converted the way the importer does: `(x, -y, z) × scale`.
+- `--offset`: the sequence time of the recording's first frame. The importer starts the sequence at
+  recording time 0, so this defaults to 0.
 
 How shots are found: the AGR2 fork writes one `bullet_impact` per bullet. That's the first surface
 it hit, or the first player if it hit one; the file doesn't say which. So a shot counts as a player

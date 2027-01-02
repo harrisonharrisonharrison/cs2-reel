@@ -85,15 +85,15 @@ def main():
     assert not third.pov
     assert close(third.muzzle, A.add((10, -6, 50), A.mul(third.direction, 24)))
 
-    # CS2 -> UE: fitted from camera positions converted the way the importer does
-    truth = FX.Space(2.3, (1, -1, 1), (120.0, -40.0, 5.0))
-    raw = [(math.cos(i) * 200, math.sin(i) * 150, 60 + i) for i in range(20)]
-    fit = FX.fit_space(raw, [truth.pos(p) for p in raw])
-    assert fit and abs(fit.scale - 2.3) < 1e-6 and fit.signs == (1, -1, 1) and close(fit.offset, truth.offset), vars(fit)
-    assert FX.fit_space(raw[:2], [truth.pos(p) for p in raw[:2]]) is None
-    assert FX.fit_space([(0, 0, 0)] * 5, [(0, 0, 0)] * 5) is None, 'a still camera pins nothing down'
-    r, u = FX.pair_by_time([(i / 60, p, None, 90) for i, p in enumerate(raw)], [(i / 60 + 0.001, truth.pos(p)) for i, p in enumerate(raw)])
-    assert len(r) == 20
+    # CS2 -> UE as the importer does it: (x, -y, z) * Models Scale, read back from the imported camera
+    space23 = FX.Space()
+    assert space23.scale == 2.3 and close(space23.pos((10, 20, 30)), (23, -46, 69))
+    raw = [(i / 60, (math.cos(i) * 200, math.sin(i) * 150, 60 + i), (0, 0, 0), 90) for i in range(20)]
+    keys = [(c[0] + 0.001, space23.pos(c[1])) for c in raw]
+    assert abs(FX.scale_from_camera(raw, keys) - 2.3) < 1e-6
+    assert FX.scale_from_camera(raw, [(t, (p[0], p[1], p[2] + 500)) for t, p in keys]) is None, 'not this recording'
+    assert FX.scale_from_camera(raw, []) is None
+    assert [e.kind for e in FX.plan([head], space23, {'muzzle': False})] == [], 'muzzle off, no map: nothing to place'
 
     # effects: a wall 40 units behind the victim, the floor at z=0, the wall at x=600
     space = FX.Space(2.0)
