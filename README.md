@@ -35,6 +35,33 @@ to `data/bot-refresh-token.txt` and the password is no longer used, so you can r
 Any field can also come from the environment: `STEAM_ID`, `STEAM_API_KEY`, `STEAM_AUTH_CODE`,
 `STEAM_LAST_SHARE_CODE`, `BOT_ACCOUNT_NAME`, `BOT_PASSWORD`.
 
+## The web page
+
+```bash
+node src/cli.js ui               # then open http://127.0.0.1:8123 (--port for another)
+```
+
+Everything below, without the command line. It runs on this PC only (`127.0.0.1`), is plain HTML and
+JavaScript with nothing to build, and uses the same files as the commands, so you can mix the two.
+
+- **Beat timeline.** A song's waveform with its beats as small markers, phrases as numbered lines and
+  drops in red. Click a beat or drop (Shift+click or drag for several), then **Mark as kill** or
+  **Mark as important kill**, and save the marks as a preset (see Beat presets). You can set where
+  the song starts and ends, and **Correct beats** moves, adds or removes beats and drops, or shifts
+  all of them. `phraseBars` sets the phrase length.
+- **Matches.** Every match with its status. Fetch new ones, pick several to record or build, or delete a
+  match, its recordings or its demo (it asks first). Opening a match gives it its own tab: play each clip,
+  star the **important kills**, leave clips out, choose camera moves, and record single clips again.
+- **Frag movie.** Pick a preset and matches, and see which kill lands on which mark before you build.
+  **Choose kill** swaps one by hand. **Quick preview** makes a small version to check the timing.
+  Your choices are saved by name; `fragmovie --movie NAME` builds them from the command line.
+- **Settings.** Every setting in `config.json`. Your API key, authentication code and bot password can
+  be replaced there but are never shown or sent to the page.
+
+Recording, rendering, fetching and finding beats go through one queue, one job at a time, with the log
+live at the bottom. Cancelling a recording quits CS2 and keeps the clips already done. The bot's Steam
+Guard code is asked for there too. Closing the browser doesn't stop a job; stopping the server does.
+
 ## Use
 
 ```bash
@@ -142,6 +169,7 @@ For video you need:
 node src/cli.js render <match id>             # record, then build data/matches/<id>/reel.mp4
 node src/cli.js record <match id>             # only record: data/matches/<id>/recording/clip_NN.agr2 (or .mp4)
 node src/cli.js reel <match id>               # only (re)build the reel from the recording
+node src/cli.js record <match id> --clips 4,7 # only these clips; the others keep their recordings
 node src/cli.js render match.clips.json       # a demo you parsed yourself
 node src/cli.js render <id> <id> <id>         # several matches, one after the other
 node src/cli.js watch --render                # fetch AND render every new match (or "autoRender": true)
@@ -518,7 +546,7 @@ It still needs the moment to fit (the bullet cam needs a victim more than 150 un
 wall in between; a chase needs you to have walked), so check `highlights` after editing: a
 chosen move that doesn't fit shows as "doesn't fit". A misspelled move stops `record` before
 the game starts. Choosing moves doesn't make a clip a highlight: `--best` still records only
-highlights. The choices survive fetching the match again.
+highlights. The choices survive fetching the match again, and so do `skip` and important kills.
 
 `"leadInMoves": ["flyIn"]` uses the fly-in every time; `"enabled": false` records every clip in
 first person as before. If the spectator modes are numbered differently in your CS2 build (the
@@ -588,7 +616,31 @@ the first time a song is used; after that it comes from that file.
    After the last one, a cut moves back at most one beat (about 0.4 s at 154 BPM). A cut stays
    where it is only when reaching a beat would take a kill off its phrase.
 
-**Which kills can land on a beat.** Only a clip's first kill, its last kill, or an HE grenade kill;
+### Beat presets
+
+A preset is a song with the beats you marked on the web page's timeline, kept in `data/presets/`. Used for
+a reel or a frag movie, its marks decide where kills land, instead of the steps above:
+
+```bash
+node src/cli.js fragmovie --preset "Drift night"
+node src/cli.js reel 3230642215713767580 --preset "Drift night" --draft   # small and quick
+```
+
+- **One kill for each mark.** Important kills (starred on a match's page, `"important": true` on a kill
+  in clips.json) go on important marks. The rest fill up by score, in the movie's order. An important
+  kill makes its clip a highlight whatever it scored.
+- **The marks decide the length.** Clips without a mark are left out. With fewer kills than marks, some
+  plain marks stay empty.
+- **Clips are cut tighter** than usual, not limited by `maxTrimSeconds`: down to
+  `music.presetMinLeadSeconds` (0.5) before a clip's first kill and `music.presetMinTailSeconds` (0.3) after its
+  last. Nothing between a clip's kills is cut, unless two of them are each on a mark.
+- **Marks out of reach are reported**, with the reason, on the Frag movie page and in the log. Two marks
+  closer than 0.8 s can't both get a kill. Two marks further apart than the footage around them (about 6 s
+  with the default `clip` settings) make the second kill early. To fix that, turn on **Fill long gaps with extra
+  clips** (`fragmovie.fillGaps`), mark a beat in between, or raise `clip.preSeconds` and fetch the match again.
+- The song starts where the first clip can begin on a bar, unless the preset says where.
+
+**Which kills can land on a beat.** Without a preset, only a clip's first kill, its last kill, or an HE grenade kill;
 the kills in the middle of a multi-kill play out as they happened. When more than one could land,
 the clip's key kill gets a little preference: the slowed-down one (a flick or a one tap), else the
 last (the end of a multi-kill).
