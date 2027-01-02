@@ -3,7 +3,7 @@ import path from 'node:path';
 import { DEFAULT_CAMERA } from './record/camera.js';
 import { DEFAULT_MUSIC } from './music.js';
 
-const DEFAULTS = {
+export const DEFAULTS = {
   steamId: '',
   steamApiKey: '',
   authCode: '',
@@ -33,6 +33,16 @@ const DEFAULTS = {
   camera: DEFAULT_CAMERA,
   // A song under reels and frag movies, with a kill on the beat now and then (src/music.js)
   music: DEFAULT_MUSIC,
+  // What `fragmovie` does when its options aren't given
+  fragmovie: {
+    top: null, // only the N best clips
+    order: 'build', // 'build' (best last), 'date' or 'score'
+    since: '', // only matches from the last 30d, 2w, 12h…
+    minScore: null, // instead of highlights.minScore
+    title: '', // the title card's first line (empty: the player's name)
+    preset: '', // a beat preset made on the web page's timeline: its marks decide where kills land
+    fillGaps: false, // with a preset: play extra clips where two marks are too far apart for two
+  },
   autoRender: false,
   cleanup: {
     deleteStagedDemo: true, // the demo copy in game/csgo/cs2reel, as soon as recording ends
@@ -120,7 +130,7 @@ const DEFAULTS = {
   },
 };
 
-const ENV = {
+export const ENV = {
   STEAM_ID: ['steamId'],
   STEAM_API_KEY: ['steamApiKey'],
   STEAM_AUTH_CODE: ['authCode'],
@@ -131,9 +141,24 @@ const ENV = {
   CS2_PATH: ['record', 'cs2Path'],
 };
 
-export function loadConfig(file = process.env.CS2_REEL_CONFIG || 'config.json') {
+/** JSON.parse, but the error never quotes the file: what's around a typo may be a password. */
+export function parseConfig(text, file = 'config.json') {
+  try {
+    return JSON.parse(text.replace(/^\uFEFF/, ''));
+  } catch (err) {
+    const at = /position (\d+)/.exec(err.message);
+    const line = at ? ` (near line ${text.slice(0, Number(at[1])).split('\n').length})` : '';
+    throw new Error(`${file} isn't valid JSON${line}: look for a missing comma or quote, or a single \\ in a path.`);
+  }
+}
+
+export function configPath() {
+  return process.env.CS2_REEL_CONFIG || 'config.json';
+}
+
+export function loadConfig(file = configPath()) {
   let fromFile = {};
-  if (fs.existsSync(file)) fromFile = JSON.parse(fs.readFileSync(file, 'utf8'));
+  if (fs.existsSync(file)) fromFile = parseConfig(fs.readFileSync(file, 'utf8'), file);
 
   const cfg = {
     ...DEFAULTS,
@@ -146,6 +171,7 @@ export function loadConfig(file = process.env.CS2_REEL_CONFIG || 'config.json') 
     cleanup: { ...DEFAULTS.cleanup, ...fromFile.cleanup },
     camera: mergeCamera(fromFile.camera),
     music: { ...DEFAULT_MUSIC, ...fromFile.music },
+    fragmovie: { ...DEFAULTS.fragmovie, ...fromFile.fragmovie },
     highlights: {
       ...DEFAULTS.highlights,
       ...fromFile.highlights,

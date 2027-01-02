@@ -293,9 +293,12 @@ export function scoreClips(clips, context = new Map(), { weights = {}, tickRate 
 
   // A multi-kill split over several clips stays whole: a highlight brings in the rest of its round.
   const highlightRounds = new Set(scored.filter((c) => c.highlight).map((c) => c.round));
-  return scored.map((c) =>
-    !c.highlight && highlightRounds.has(c.round) ? { ...c, highlight: true, highlightReason: 'same round as a highlight' } : c,
-  );
+  return scored.map((c) => {
+    if (c.highlight) return c;
+    // a kill marked important by hand makes its clip a highlight, whatever it scored
+    if (c.kills.some((k) => k.important === true)) return { ...c, highlight: true, highlightReason: 'marked important' };
+    return highlightRounds.has(c.round) ? { ...c, highlight: true, highlightReason: 'same round as a highlight' } : c;
+  });
 }
 
 /** Scores a clips.json again with the current settings, from the facts saved on its kills. */

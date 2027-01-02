@@ -100,7 +100,7 @@ export function pruneRecording(recordingDir) {
   const file = path.join(recordingDir, 'recording.json');
   const recording = readJson(file);
   if (!recording?.clips) return;
-  const clips = recording.clips.filter((rec) => fs.existsSync(path.join(recordingDir, rec.video)));
+  const clips = recording.clips.filter((rec) => [rec.video, rec.agr2].some((f) => f && fs.existsSync(path.join(recordingDir, f))));
   if (clips.length !== recording.clips.length) fs.writeFileSync(file, JSON.stringify({ ...recording, clips }, null, 2));
 }
 
@@ -125,6 +125,22 @@ export function matchCleanupItems(matchDir, { level = 'demos', highlights, keepH
   add(rel('match.dem'), 'demo (reel is done)');
   if (level === 'clips') items.push(...recordingItems(matchDir, { highlights, keepHighlights }));
   return { items, skipped: null };
+}
+
+/** What deleting part of one match by hand removes: its 'demo', its 'recording', or 'all' of it. */
+export function deletePlan(cfg, matchId, what) {
+  const dir = path.join(cfg.dataDir, 'matches', matchId);
+  const targets = {
+    demo: [['match.dem', 'demo'], ['match.dem.part', 'unfinished download']],
+    recording: [['recording', 'recorded clips']],
+    all: [['', 'whole match folder']],
+  }[what];
+  if (!targets) throw new Error(`Can't delete "${what}": it's demo, recording or all.`);
+  const items = targets
+    .map(([name, reason]) => ({ path: path.join(dir, name), reason, matchId }))
+    .filter((it) => fs.existsSync(it.path))
+    .map((it) => ({ ...it, bytes: sizeOf(it.path) }));
+  return { items, skipped: [], bytes: items.reduce((s, it) => s + it.bytes, 0) };
 }
 
 export function parseAge(text) {

@@ -388,3 +388,59 @@ test('regular HLAE (no mirv_agr2) is caught on the first clip, and settings are 
   assert.throws(() => agr2Commands({ agr2: { killfeed: 3 } }), /killfeed/);
   assert.deepEqual(outputsOf({}), { agr2: true, video: false });
 });
+
+test('a game that can\'t be started doesn\'t keep the process waiting', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cs2reel-rec-'));
+  const cfg = loadConfig(path.join(tmp, 'none.json'));
+  cfg.dataDir = path.join(tmp, 'data');
+  cfg.record = { ...cfg.record, cs2Path: path.join(tmp, 'cs2'), port: 0, launchTimeoutSeconds: 200, output: 'video' };
+  const demo = path.join(tmp, 'match.dem');
+  fs.writeFileSync(demo, 'x');
+  const link = await new HlaeLink({ port: 0 }).listen();
+  const run = recordMatch(plan(demo), { cfg, outDir: path.join(tmp, 'rec'), link, launch: () => { throw new Error('no HLAE'); }, log: () => {}, waitForExit: async () => 'gone' });
+  await assert.rejects(run, /no HLAE/);
+  assert.equal(link.listenerCount('connected'), 1);
+  await link.close();
+  assert.equal(link.listenerCount('connected'), 0, 'the wait for the game is over');
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test('recording one clip again keeps the others, and cancelling quits the game', { timeout: 60_000 }, async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cs2reel-rec-'));
+  const cs2Path = path.join(tmp, 'cs2');
+  const demo = path.join(tmp, 'match.dem');
+  fs.writeFileSync(demo, 'not really a demo');
+  const cfg = loadConfig(path.join(tmp, 'none.json'));
+  cfg.record = { ...cfg.record, cs2Path, port: 0, launchTimeoutSeconds: 20, output: 'video' };
+  cfg.dataDir = path.join(tmp, 'data');
+  const outDir = path.join(tmp, 'rec');
+  fs.mkdirSync(outDir);
+  const p = plan(demo);
+  const allClips = p.clips;
+  // clips 1 and 3 were recorded before, at 60 fps; clip 2's old recording holds other ticks
+  for (const n of [1, 2, 3]) fs.writeFileSync(path.join(outDir, `clip_0${n}.mp4`), 'x');
+  const old = (index, startedAtTick, endedAtTick) => ({ index, video: `clip_0${index}.mp4`, startedAtTick, endedAtTick });
+  fs.writeFileSync(path.join(outDir, 'recording.json'), JSON.stringify({ fps: 60, clips: [old(1, 2000, 2384), old(2, 5, 10), old(3, 9000, 9256)] }));
+  const players = [{ index: 7, steamId: ME }];
+  const game = new FakeCs2({ csgoDir: path.join(cs2Path, 'game', 'csgo'), players });
+  let link = await new HlaeLink({ port: 0 }).listen();
+  try {
+    p.clips = [allClips[2]];
+    const m = await recordMatch(p, { cfg, outDir, allClips, link, launch: (o) => game.start(o), log: () => {} });
+    assert.deepEqual(m.clips.map((c) => [c.index, c.fps]), [[1, 60], [3, cfg.record.fps]]);
+    await link.close();
+
+    link = await new HlaeLink({ port: 0 }).listen();
+    p.clips = allClips;
+    const log = (l) => l.endsWith(': recording') && l.startsWith('clip 2/3') && setTimeout(() => link.cancel(), 50);
+    await assert.rejects(recordMatch(p, { cfg, outDir, allClips, link, launch: (o) => game.start(o), log }), /cancelled/);
+    assert.equal(game.quits, 2, 'the game is quit after a cancel too');
+    assert.ok(!fs.existsSync(path.join(outDir, 'takes')));
+    const left = JSON.parse(fs.readFileSync(path.join(outDir, 'recording.json'), 'utf8'));
+    assert.deepEqual(left.clips.map((c) => c.index), [1, 3], 'what was done is kept');
+  } finally {
+    game.stop();
+    await link.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

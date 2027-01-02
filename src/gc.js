@@ -66,7 +66,8 @@ export class GameCoordinator {
     }
 
     this.ready = (async () => {
-      await withTimeout(loggedOn, 60_000, 'Timed out logging the bot on to Steam.');
+      // a first login waits for someone to type the Steam Guard code
+      await withTimeout(loggedOn, savedToken ? 60_000 : 300_000, 'Timed out logging the bot on to Steam.');
       // CS2 is free; this makes sure the bot account has the licence the GC requires.
       await this.user.requestFreeLicense([CS2_APP_ID]).catch(() => {});
       this.user.gamesPlayed([CS2_APP_ID]);

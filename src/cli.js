@@ -11,7 +11,9 @@ import { processShareCode } from './pipeline.js';
 import { analyseDemo, listPlayers, readDemo } from './parse.js';
 import { isSkipped, matchPaths, readPlan, recordTarget, reelTarget, renderTarget, setSkip } from './record/render.js';
 import { buildFragMovie } from './fragmovie.js';
-import { beatsFile, findSong, resolveMusic, songBeats, songsIn } from './music.js';
+import { beatsFile, findSong, musicWithPreset, songBeats, songsIn } from './music.js';
+import { movieStore } from './presets.js';
+import { cancel, isCancelled, onCancel } from './cancel.js';
 import { LOOKS, cubeFor, previewLook, resolveLook } from './record/look.js';
 import { run } from './record/reel.js';
 import { cameraTag, checkCameraChoices, planCameras } from './record/camera.js';
@@ -21,6 +23,8 @@ import { applyCleanup, formatBytes, parseAge, planCleanup } from './cleanup.js';
 import readline from 'node:readline/promises';
 
 const HELP = `cs2-reel: fetch your CS2 demos and work out which moments to clip
+
+  ui      [--port 8123]       all of this as a web page on this PC (http://127.0.0.1:8123)
 
   decode  <share code>        show the match id, outcome id and token in a share code
   players <demo.dem>          list the players in a demo, with SteamIDs and kills
@@ -41,6 +45,10 @@ const HELP = `cs2-reel: fetch your CS2 demos and work out which moments to clip
           --music NAME: a song under the reel, with kills on the beat now and then; NAME is a
           file, or a file name (or its start) in the music folder; "none" for no music
           (default: music.file in config.json)
+          --preset NAME (reel, render, fragmovie): a beat preset made on the web page's
+          timeline; its marks decide where kills land
+          --draft (reel, fragmovie): a small, quick version to check the timing
+          --clips N,N (record): only these clips, keeping the recordings of the others
 
   highlights <match id | x.clips.json | demo.dem> [--steamid ID] [--all]
           rank a match's clips by score, with why, and the camera moves each gets [cam: …];
@@ -49,9 +57,9 @@ const HELP = `cs2-reel: fetch your CS2 demos and work out which moments to clip
           leave clips out of record, reel and fragmovie without deleting them ("skip": true
           in clips.json); --undo puts them back
   fragmovie [match ids…] [--top N] [--order build|date|score] [--since 30d]
-            [--min-score N] [--title TEXT] [--out file.mp4] [--music NAME]
+            [--min-score N] [--title TEXT] [--out file.mp4] [--music NAME] [--movie NAME]
           the recorded highlights of all matches in one video; build (default) saves the
-          best for last
+          best for last. --movie: one saved on the web page, with its preset and choices
   look [NAME | file.cube] [--preview clip.mp4] [--out FILE]
           the reel's color grade (reel.look: ${Object.keys(LOOKS).join(', ')}, or a .cube LUT):
           --preview writes a before/after picture of a clip (or a picture);
@@ -98,6 +106,7 @@ async function poll(cfg, state, { render = cfg.autoRender, link } = {}) {
 
   console.log(`${codes.length} match(es) to process`);
   for (const code of codes) {
+    if (isCancelled()) return;
     let matchId = null;
     try {
       ({ matchId } = await processShareCode(code, { cfg, state, gc: lazyGc(cfg) }));
@@ -106,12 +115,15 @@ async function poll(cfg, state, { render = cfg.autoRender, link } = {}) {
     }
     state.lastShareCode = code;
     if (render && matchId) {
+      const off = onCancel(() => link?.cancel());
       try {
         const reel = await renderTarget(matchId, cfg, { link });
         state.updateMatch(matchId, { status: 'rendered', reel: reel.file });
       } catch (err) {
         state.updateMatch(matchId, { status: 'render-failed', error: err.message });
         console.error(`  render failed: ${err.message} (retry with: render ${matchId})`);
+      } finally {
+        off();
       }
     }
   }
@@ -121,12 +133,17 @@ async function main() {
   const { positionals, values } = parseArgs({
     allowPositionals: true,
     options: {
+      // a level for cleanup, a list of clip numbers for record
+      clips: { type: process.argv[2] === 'record' ? 'string' : 'boolean' },
+      preset: { type: 'string' },
+      draft: { type: 'boolean' },
+      movie: { type: 'string' },
+      port: { type: 'string' },
       steamid: { type: 'string' },
       out: { type: 'string' },
       interval: { type: 'string' },
       render: { type: 'boolean' },
       'older-than': { type: 'string' },
-      clips: { type: 'boolean' },
       all: { type: 'boolean' },
       'dry-run': { type: 'boolean' },
       'include-highlights': { type: 'boolean' },
@@ -151,6 +168,15 @@ async function main() {
   const cfg = loadConfig();
 
   switch (command) {
+    case 'ui': {
+      const { startServer } = await import('./web/server.js');
+      const port = Number(values.port ?? 8123);
+      if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('--port is a number from 1 to 65535.');
+      const { url } = await startServer({ port });
+      console.log(`cs2-reel is running at ${url} (Ctrl+C to stop)`);
+      return;
+    }
+
     case 'decode':
       console.log(decodeShareCode(arg));
       return;
@@ -192,13 +218,16 @@ async function main() {
       return;
     }
 
-    case 'record':
+    case 'record': {
       need(arg, 'record <match id | clips.json> [more…]');
-      await eachMatch([arg, ...moreArgs], cfg, (target, link) => recordTarget(target, cfg, { onlyHighlights: values.best, link }));
+      const clips = values.clips?.split(',').map(Number);
+      if (clips && (moreArgs.length || clips.some((n) => !Number.isInteger(n)))) throw new Error('--clips takes clip numbers of one match, like --clips 4,7.');
+      await eachMatch([arg, ...moreArgs], cfg, (target, link) => recordTarget(target, cfg, { onlyHighlights: values.best, clips, link }));
       return;
+    }
 
     case 'reel':
-      await reelTarget(need(arg, 'reel <match id | clips.json>'), cfg, { onlyHighlights: values.best, music: values.music });
+      await reelTarget(need(arg, 'reel <match id | clips.json>'), cfg, { onlyHighlights: values.best, music: values.music, preset: values.preset, draft: values.draft });
       return;
 
     case 'highlights': {
@@ -245,17 +274,31 @@ async function main() {
     }
 
     case 'fragmovie': {
-      const order = values.order ?? 'build';
+      // options given here win over the saved movie's, and those over config.json's
+      const movie = values.movie ? movieStore(cfg).find(values.movie) : {};
+      const set = (flag, saved, fallback) => flag ?? (saved || (values.movie ? undefined : fallback || undefined));
+      const order = set(values.order, movie.order, cfg.fragmovie.order) ?? 'build';
+      const since = set(values.since, movie.since, cfg.fragmovie.since);
+      const top = set(values.top, movie.top, cfg.fragmovie.top);
+      const minScore = values['min-score'] ?? (values.movie ? movie.minScore : cfg.fragmovie.minScore);
+      const ids = [arg, ...moreArgs].filter(Boolean);
+      const music = set(values.music, movie.music);
+      // --music on its own means "this song, the usual way", not the default preset
+      const preset = set(values.preset, movie.preset, values.music ? undefined : cfg.fragmovie.preset);
       if (!['build', 'date', 'score'].includes(order)) throw new Error('--order is build, date or score.');
       const { file, clips, seconds } = await buildFragMovie(cfg, {
-        matchIds: [arg, ...moreArgs].filter(Boolean),
-        top: values.top ? Number(values.top) : undefined,
+        matchIds: ids.length ? ids : movie.matchIds ?? [],
+        top: top ? Number(top) : undefined,
         order,
-        sinceMs: values.since ? parseAge(values.since) : undefined,
-        minScore: values['min-score'] != null ? Number(values['min-score']) : undefined,
-        title: values.title,
+        sinceMs: since ? parseAge(since) : undefined,
+        minScore: minScore != null ? Number(minScore) : undefined,
+        title: set(values.title, movie.title, cfg.fragmovie.title),
         out: values.out,
-        music: values.music,
+        music,
+        preset,
+        swaps: movie.swaps,
+        fillGaps: values.movie ? movie.fillGaps : cfg.fragmovie.fillGaps,
+        draft: values.draft,
       });
       console.log(`done: ${file} (${clips} clips, ${seconds.toFixed(0)}s)`);
       return;
@@ -278,7 +321,7 @@ async function main() {
     case 'render': {
       need(arg, 'render <match id | clips.json> [more…]');
       // the song first: a missing song or a beat-detection problem shows before any recording
-      const music = resolveMusic(values.music, cfg);
+      const music = musicWithPreset(values.music, values.preset, cfg);
       await eachMatch([arg, ...moreArgs], cfg, async (target, link) => {
         const { file } = await renderTarget(target, cfg, { onlyHighlights: values.best, music, link });
         console.log(`done: ${file}`);
@@ -360,6 +403,7 @@ async function main() {
 async function eachMatch(targets, cfg, fn) {
   const link = await new HlaeLink({ port: cfg.record.port }).listen();
   const failed = [];
+  const off = onCancel(() => link.cancel());
   try {
     for (const [n, target] of targets.entries()) {
       if (targets.length > 1) console.log(`\n=== match ${n + 1}/${targets.length}: ${target} ===`);
@@ -368,9 +412,11 @@ async function eachMatch(targets, cfg, fn) {
       } catch (err) {
         failed.push(target);
         console.error(`error (${target}): ${err.message}`);
+        if (isCancelled()) break;
       }
     }
   } finally {
+    off();
     await link.close();
   }
   if (targets.length > 1) {
@@ -432,9 +478,19 @@ function printClips(r) {
   if (r.summary.highlights != null) console.log(`★ highlight: ${r.summary.highlights} clip(s). "highlights" shows why.`);
 }
 
+// Started by the web page: it asks to stop over this channel, so CS2 is quit and raw takes are
+// deleted first. Ctrl+C in its window reaches this process too; the page's server handles that.
+if (process.send) {
+  const stop = () => cancel() || process.exit(130);
+  process.on('message', (m) => m === 'cancel' && stop());
+  process.on('disconnect', stop);
+  process.on('SIGINT', () => {});
+  process.channel.unref();
+}
+
 main()
   .catch((err) => {
     console.error(`error: ${err.message}`);
-    process.exitCode = 1;
+    process.exitCode = isCancelled() ? 130 : 1;
   })
   .finally(() => gc?.close());

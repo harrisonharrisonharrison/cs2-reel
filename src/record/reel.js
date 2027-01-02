@@ -3,10 +3,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { checkCancelled, isCancelled, onCancel } from '../cancel.js';
 import { blendFrames, effectsGraph, slowRanges } from './effects.js';
 import { cubeFor, lookFilters } from './look.js';
 import { flashFilters, planSync, syncInfo, trimRanges } from '../music.js';
 import { findCinematics, withCinematics } from '../cinematics.js';
+import { clock, killList, presetTimeline } from '../presetSync.js';
 
 const dropsIn = (beats, offset, length) => (beats.drops ?? []).filter((t) => t - offset > 0 && t - offset < length).length;
 
@@ -17,15 +19,17 @@ const FONT_CANDIDATES = [
   '/System/Library/Fonts/Supplemental/Arial Bold.ttf',
 ];
 
-export function run(bin, args, { cwd, stderr = false } = {}) {
+export async function run(bin, args, { cwd, stderr = false } = {}) {
+  checkCancelled();
   return new Promise((resolve, reject) => {
     const child = spawn(bin, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+    const off = onCancel(() => child.kill());
     let out = '';
     let err = '';
     child.stdout.on('data', (d) => (out += d));
     child.stderr.on('data', (d) => (err += d));
     child.on('error', (e) => reject(new Error(`Could not run ${bin}: ${e.message}`)));
-    child.on('close', (code) => (code === 0 ? resolve(stderr ? err : out) : reject(new Error(`${bin} failed (${code}):\n${err.slice(-2000)}`))));
+    child.on('close', (code) => (off(), isCancelled() ? reject(new Error('cancelled')) : code === 0 ? resolve(stderr ? err : out) : reject(new Error(`${bin} failed (${code}):\n${err.slice(-2000)}`))));
   });
 }
 
@@ -63,6 +67,14 @@ export function cinematicGraph({ duration: D, cut: X, keepStart = 1, keepEnd = 1
     f ? `[da][db]acrossfade=d=${n(f)}[afx]` : '[da][db]concat=n=2:v=0:a=1[afx]',
   ];
   return { graph: [...v, ...au], crossfade: f };
+}
+
+const lengths = new Map(); // planning a video again (the web page does, a lot) needn't probe every clip again
+async function clipLength(ffprobe, file) {
+  const st = fs.statSync(file);
+  const key = `${file}|${st.size}|${st.mtimeMs}`;
+  if (!lengths.has(key)) lengths.set(key, await durationOf(ffprobe, file));
+  return lengths.get(key);
 }
 
 async function durationOf(ffprobe, file) {
@@ -149,12 +161,48 @@ function drawText(file, { size, y, box = true }) {
  * @param segments [{video, audio|null, label|null, slow?: [{start, end}], captureFps?, sync?}] with absolute
  *        paths; sync is what the music sync needs to know (music.js syncInfo)
  * @param effects cfg.effects: motion blur and slow motion (see effects.js)
+ * @param title the title card's lines, or a function giving them for the segments that made it in
  * @param music null, or {song, beats, settings: cfg.music}: the song goes under the video, and now
- *        and then a kill is moved onto a beat (music.js)
+ *        and then a kill is moved onto a beat (music.js). With {preset, swaps, fillGaps} the
+ *        preset's marks decide which clips play and where their kills land (presetSync.js)
+ * @param planOnly work out the preset's plan and return it, without making anything
  */
-export async function buildVideo({ title, segments, workDir, out, reel, effects, music = null, log = console.log }) {
+export async function buildVideo({ title, segments, workDir, out, reel, effects, music = null, log = console.log, planOnly = false }) {
   const { width: W, height: H, fps } = reel;
   if (!segments.length) throw new Error('Nothing to put in the video: no recorded clips.');
+  const font = findFont(reel.fontFile);
+  const text = Boolean(font) && (reel.labels || reel.titleCard);
+  const withTitle = Boolean(reel.titleCard && text && title?.length !== 0 && title);
+  const speed = effects?.slowMotionSpeed ?? 0.25;
+  const startAt = withTitle ? reel.titleSeconds : 0;
+
+  // every clip's length first: the music sync plans the whole video before any of it is made
+  let clips = [];
+  for (let i = 0; i < segments.length; i += 8) {
+    const batch = await Promise.all(segments.slice(i, i + 8).map((segment) => clipLength(reel.ffprobePath, segment.video)));
+    batch.forEach((src, k) => {
+      const segment = segments[i + k];
+      const slow = (segment.slow ?? [])
+        .map((r) => ({ start: Math.min(r.start, src), end: Math.min(r.end, src) }))
+        .filter((r) => r.end > r.start);
+      if (segment.cinematic) clips.push({ duration: src, slow: [], kills: [], syncKills: [], keyKill: null, score: 0, cinematic: segment.cinematic });
+      else clips.push({ duration: src, slow, ...(segment.sync ?? { kills: [], keyKill: null }) });
+    });
+  }
+  let sync;
+  let plan = null;
+  if (music?.preset) {
+    ({ segments, clips, sync, plan } = presetTimeline(segments, clips, music, { fps, speed, startAt }));
+    if (planOnly) return { plan, segments };
+    for (const note of plan.notes) log(`preset: ${note}`);
+    for (const k of plan.marks.filter((x) => x.status !== 'hit')) log(`preset: no kill on ${clock(k.time)}: ${k.why}`);
+    if (!segments.length) throw new Error(`None of the marks in the preset "${music.preset.name}" can get a kill: see the lines above.`);
+  } else {
+    const settings = { ...music?.settings, sync: Boolean(music && music.settings?.sync !== false) };
+    sync = planSync(clips, music?.beats ?? { beats: [] }, { music: settings, fps, speed, startAt });
+  }
+  const titleText = typeof title === 'function' ? title(segments) : title;
+
   fs.rmSync(workDir, { recursive: true, force: true });
   fs.mkdirSync(workDir, { recursive: true });
   try {
@@ -164,8 +212,6 @@ export async function buildVideo({ title, segments, workDir, out, reel, effects,
   }
 
   async function build() {
-    const font = findFont(reel.fontFile);
-    const text = Boolean(font) && (reel.labels || reel.titleCard);
     if (font) fs.copyFileSync(font, path.join(workDir, 'font.ttf'));
     else log('no font found (set reel.fontFile): the video will have no text');
 
@@ -180,26 +226,10 @@ export async function buildVideo({ title, segments, workDir, out, reel, effects,
     const look = cube ? lookFilters(reel, 'look.cube') : [];
     const parts = [];
 
-    const withTitle = Boolean(reel.titleCard && text && title?.length);
-    const speed = effects?.slowMotionSpeed ?? 0.25;
-
-    // every clip's length first: the music sync plans the whole video before any of it is made
-    const clips = [];
-    for (const segment of segments) {
-      const src = await durationOf(reel.ffprobePath, segment.video);
-      const slow = (segment.slow ?? [])
-        .map((r) => ({ start: Math.min(r.start, src), end: Math.min(r.end, src) }))
-        .filter((r) => r.end > r.start);
-      if (segment.cinematic) clips.push({ duration: src, slow: [], kills: [], syncKills: [], keyKill: null, score: 0, cinematic: segment.cinematic });
-      else clips.push({ duration: src, slow, ...(segment.sync ?? { kills: [], keyKill: null }) });
-    }
-    const settings = { ...music?.settings, sync: Boolean(music && music.settings?.sync !== false) };
-    const sync = planSync(clips, music?.beats ?? { beats: [] }, { music: settings, fps, speed, startAt: withTitle ? reel.titleSeconds : 0 });
-
     // the whole video fades in from black (title card or first clip), sound included
     const startFade = Math.max(0, reel.startFadeSeconds ?? 0);
     if (withTitle) {
-      const filters = title.map((line, i) => {
+      const filters = titleText.map((line, i) => {
         fs.writeFileSync(path.join(workDir, `title_${i}.txt`), line);
         const size = i === 0 ? Math.round(H / 11) : Math.round(H / 24);
         const y = i === 0 ? `(h/2)-${Math.round(H / 8)}` : `(h/2)+${Math.round(H / 20) + (i - 1) * Math.round(H / 16)}`;
@@ -242,7 +272,7 @@ export async function buildVideo({ title, segments, workDir, out, reel, effects,
       const hold = last ? Math.max(0, Math.round((reel.endHoldSeconds ?? 0) * fps)) : 0;
       const d = (frames + hold) / fps;
       const { fadeIn, fadeOut } = partFades(i, segment, d);
-      const notes = [ranges.length && `${ranges.length} slow-motion moment(s)`, synced && `kill on the ${synced.kind === 'phrase' ? 'phrase start' : synced.kind} at ${synced.kill.toFixed(2)}s`].filter(Boolean);
+      const notes = [ranges.length && `${ranges.length} slow-motion moment(s)`, synced && `kill on the ${{ phrase: 'phrase start', important: 'important mark' }[synced.kind] ?? synced.kind} at ${synced.kill.toFixed(2)}s`].filter(Boolean);
       log(`video: part ${n}/${segments.length} (${d.toFixed(1)}s${notes.length ? `, ${notes.join(', ')}` : ''})`);
 
       const vf = [fit, ...look, `tpad=stop_mode=clone:stop_duration=${(1 + hold / fps).toFixed(3)}`];
@@ -254,6 +284,9 @@ export async function buildVideo({ title, segments, workDir, out, reel, effects,
       if (synced) {
         // a quick white flash on the kill: strong on a drop, short and faint on other beats
         vf.push(...flashFilters(synced.kind, synced.kill - sync.segments[i].startFrame / fps, fps, music?.settings));
+      }
+      for (const hit of sync.segments[i].also ?? []) {
+        vf.push(...flashFilters(hit.kind, hit.kill - sync.segments[i].startFrame / fps, fps, music?.settings));
       }
       vf.push(...fadeInOut('fade', fadeIn, fadeOut, d));
       const af = ['apad', ...fadeInOut('afade', fadeIn, fadeOut, d)].join(',');
@@ -334,13 +367,18 @@ export async function buildVideo({ title, segments, workDir, out, reel, effects,
       musicInfo = { song: music.song, tempo: music.beats.tempo, offset: sync.offset, synced: kills.length, drops: sync.drops, kills, cuts: sync.cuts, cutsOnBeat: sync.cutsOnBeat };
       const withKill = segments.filter((s) => s.sync?.keyKill != null).length;
       const inReel = dropsIn(music.beats, sync.offset, length);
-      log(`music: ${path.basename(music.song)} (${Math.round(music.beats.tempo)} BPM, from ${sync.offset.toFixed(1)}s): ${kills.length} of ${withKill} kills on the beat` +
+      if (plan) {
+        const marked = plan.marks.length;
+        const imp = plan.marks.filter((k) => k.important).length;
+        log(`music: ${path.basename(music.song)} (${Math.round(music.beats.tempo)} BPM, from ${sync.offset.toFixed(1)}s), preset "${music.preset.name}": ` +
+          `${sync.synced} of ${marked} marks have their kill${imp ? `, ${sync.drops} of ${imp} important` : ''}, ${sync.cutsOnBeat} of ${sync.cuts} cuts on the beat`);
+      } else log(`music: ${path.basename(music.song)} (${Math.round(music.beats.tempo)} BPM, from ${sync.offset.toFixed(1)}s): ${kills.length} of ${withKill} kills on the beat` +
         (inReel ? `, ${sync.drops} of ${inReel} drop(s) on a kill` : '') +
         (sync.cuts ? `, ${sync.cutsOnBeat} of ${sync.cuts} cuts on the beat` : ''));
     }
     const total = await durationOf(reel.ffprobePath, outAbs);
     log(`video: ${outAbs} (${total.toFixed(1)}s)`);
-    return { file: outAbs, seconds: total, music: musicInfo };
+    return { file: outAbs, seconds: total, music: musicInfo, shots: segments.length, plan };
   }
 }
 
@@ -371,8 +409,9 @@ export function reelSegments(plan, recording, recordingDir, { onlyHighlights = f
         video: path.resolve(recordingDir, rec.video),
         audio: audio && fs.existsSync(audio) ? audio : null,
         label: clip ? clipLabel(clip) : null,
-        captureFps: recording.fps,
+        captureFps: rec.fps ?? recording.fps,
         slow,
+        killList: clip ? killList(clip, { matchId: plan.matchId, startedAtTick: rec.startedAtTick, tickRate: plan.tickRate }) : [],
         sync: syncInfo(clip, { startedAtTick: rec.startedAtTick, tickRate: plan.tickRate, camera: rec.camera, slow }),
       };
     });
